@@ -4,8 +4,10 @@
 // work with what the site itself provides. Every http(s) request is recorded
 // (page.__requests); CSP violations are reported as console errors, which end
 // up in page.__errors. COVERAGE_JS_OVERRIDE / INDEX_HTML_OVERRIDE substitute
-// coverage.js / coverage/index.html and HEADERS_FILE substitutes _headers —
-// used by mutation-check.js to prove the tests fail on a broken implementation.
+// coverage.js / coverage/index.html, HEADERS_FILE substitutes _headers and
+// NOT_FOUND_FILE substitutes 404.html — used by mutation-check.js to prove the
+// tests fail on a broken implementation. Unknown paths get 404.html with
+// status 404 and the headers for that path, as on Cloudflare Pages.
 'use strict';
 const http = require('http');
 const fs = require('fs');
@@ -24,7 +26,10 @@ function serve() {
     let f = path.join(ROOT, p);
     if (override && p === '/coverage/coverage.js') f = override;
     else if (indexOverride && p === '/coverage/index.html') f = indexOverride;
-    else if (!(f === ROOT || f.startsWith(ROOT + path.sep)) || !fs.existsSync(f)) { res.writeHead(404); return res.end(); }
+    else if (!(f === ROOT || f.startsWith(ROOT + path.sep)) || !fs.existsSync(f)) {
+      res.writeHead(404, { ...headersFor(p), 'content-type': types['.html'] });
+      return fs.createReadStream(process.env.NOT_FOUND_FILE || path.join(ROOT, '404.html')).pipe(res);
+    }
     res.writeHead(200, { ...headersFor(p), 'content-type': types[path.extname(f)] || 'application/octet-stream' });
     fs.createReadStream(f).pipe(res);
   });

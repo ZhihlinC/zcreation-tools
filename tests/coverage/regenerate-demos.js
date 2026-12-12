@@ -3,7 +3,7 @@
 // HTML", and write the download back over the demo file. Layout data is
 // carried over exactly (checked below); only the embedded tool code, the
 // generated-at timestamp and the metadata comment change.
-// Usage: node regenerate-demos.js   (P5_LOCAL optional, see README.md)
+// Usage: node regenerate-demos.js   (needs no network, see README.md; saves with the p5 in site/coverage/vendor/)
 'use strict';
 const { chromium } = require('playwright');
 const fs = require('fs');

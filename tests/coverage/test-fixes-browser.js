@@ -34,7 +34,8 @@ const download = (page, click) => Promise.all([page.waitForEvent('download', { t
     const tp = await newPage(browser, { locale: 'zh-TW' });
     await tp.goto(base + '/coverage/');
     await ready(tp);
-    check("H-03 loading /coverage/ asks for nothing outside the test server (browser language zh-TW, the kind p5's own translator would fetch files for)", tp.__thirdParty().length === 0, tp.__thirdParty());
+    // zh-TW because that is the author's browser language. (p5.min.js carries translator code with a jsDelivr URL, but this build never starts it; the check would catch a build that does.)
+    check('H-03 loading /coverage/ asks for nothing outside the test server and logs no error (browser language zh-TW)', tp.__thirdParty().length === 0 && tp.__errors.length === 0, { requests: tp.__thirdParty(), errors: tp.__errors });
     check('H-03 control: p5 is requested from /coverage/vendor/', tp.__requests.some(u => u.endsWith('/coverage/vendor/p5.min.js')), tp.__requests);
     await tp.context().close();
   }
@@ -138,6 +139,21 @@ const download = (page, click) => Promise.all([page.waitForEvent('download', { t
       const q2 = await sceneOk(gen2, 'H-02 file re-saved from the offline saved file, opened offline', 'CSP 測試');
       await q2.context().close();
     }
+  }
+
+  // ===================================================================== H-07 mistyped URLs get the styled 404 page
+  // (the 404 page is served with the headers of the path that was asked for, so /coverage/… comes with the /coverage/ CSP)
+  {
+    const np = await newPage(browser);
+    for (const p of ['/no-such-page', '/coverage/no-such-page', '/pdf/no-such-page']) {
+      const nErr = np.__errors.length;
+      const r = await np.goto(base + p);
+      const other = np.__errors.slice(nErr).filter(e => !/status of 404/.test(e));  // Chromium logs the 404 of the page itself
+      const st = await np.evaluate(() => ({ title: document.title, maxWidth: getComputedStyle(document.body).maxWidth, home: document.querySelector('a').getAttribute('href') }));
+      check(`H-07 ${p}: status 404, the 404 page renders styled, no CSP violation`,
+        r.status() === 404 && /^Page not found/.test(st.title) && st.maxWidth === '640px' && st.home === '/' && other.length === 0, { status: r.status(), st, errors: other });
+    }
+    await np.context().close();
   }
 
   // ===================================================================== H-07 pages cannot be framed

@@ -305,13 +305,18 @@ check('F-19 live title for an unnamed layout', api.layoutTitle('  ') === 'Sound 
   const nf = read(process.env.NOT_FOUND_FILE || path.join(SITE, '404.html'));
   check('H-07 404.html is noindex', /<meta name="robots" content="noindex">/.test(nf));
   check('H-07 404.html links home with an absolute href (it is served at any depth)', /<a href="\/">/.test(nf));
-  check('H-07 404.html needs nothing else: no script, no other link, no external resource',
-    !/<script/i.test(nf) && (nf.match(/\b(src|href)="[^"]*"/g) || []).join() === 'href="/"' && !/https?:\/\//.test(nf), nf.match(/\b(src|href)="[^"]*"/g));
+  // no inline <style>: a 404 under /coverage/ comes with the /coverage/ CSP (style-src 'self')
+  check('H-07 404.html needs nothing else: no script, no inline style, no external resource; its only links are / and /404.css',
+    !/<script/i.test(nf) && !/<style|\sstyle=/i.test(nf) && (nf.match(/\b(src|href)="[^"]*"/g) || []).sort().join() === 'href="/",href="/404.css"' && !/https?:\/\//.test(nf), nf.match(/\b(src|href)="[^"]*"/g));
+  check('H-07 404.css pulls in nothing (no url(), no @import)', !/url\(|@import/i.test(read(path.join(SITE, '404.css'))));
   check('H-07 404.html says the page was not found', /<title>Page not found/.test(nf) && /<h1>Page not found<\/h1>/.test(nf));
   check('H-07 404.html is not in the sitemap', !/404/.test(read(path.join(SITE, 'sitemap.xml'))));
 
   // H-08 vendored p5 + the page that loads it
-  const p5src = read(path.join(SITE, 'coverage/vendor/p5.min.js'));
+  const p5file = process.env.P5_VENDOR_FILE || path.join(SITE, 'coverage/vendor/p5.min.js');
+  check('H-08 vendor/p5.min.js is byte-identical to lib/p5.min.js of the p5@1.11.0 npm package (sha256)',
+    require('crypto').createHash('sha256').update(fs.readFileSync(p5file)).digest('hex') === 'b6f0ef3dee06b7e7bd1636c3a130b1a76ca75f5cd8a236500161bc117fca327b');
+  const p5src = read(p5file);
   const banner = /^\/\*! p5\.js v(\d+\.\d+\.\d+)/.exec(p5src);
   check('H-08 vendor/p5.min.js is p5.js v1.11.0', banner && banner[1] === '1.11.0', p5src.slice(0, 60));
   check('H-08 LICENSE-p5js is the LGPL 2.1 text', /GNU LESSER GENERAL PUBLIC LICENSE\s+Version 2\.1/.test(read(path.join(SITE, 'coverage/vendor/LICENSE-p5js'))));
@@ -332,6 +337,10 @@ check('F-19 live title for an unnamed layout', api.layoutTitle('  ') === 'Sound 
   const demos = fs.readdirSync(path.join(SITE, 'demo')).filter(f => f.endsWith('.html'));
   const notSelfContained = demos.filter(f => !selfContained(read(path.join(SITE, 'demo', f))));
   check('H-09 every demo carries p5 inline and loads no script from another site', demos.length === 2 && notSelfContained.length === 0, notSelfContained);
+  const p5Body = html => { const m = /<script\b[^>]*\bid="p5-inline"[^>]*>([\s\S]*?)<\/script>/.exec(html); return m && m[1]; };
+  const vendored = read(path.join(SITE, 'coverage/vendor/p5.min.js'));
+  const staleP5 = demos.filter(f => p5Body(read(path.join(SITE, 'demo', f))) !== vendored);
+  check('H-09 every demo embeds exactly the vendored p5.min.js (re-run regenerate-demos.js after a p5 change)', demos.length === 2 && staleP5.length === 0, staleP5);
   check('H-09 control: the same check rejects a file saved before 1.2.0', !selfContained(read(path.join(__dirname, 'fixtures/legacy-cdn-Dolby-Atmos-7.1.4.html'))));
 }
 

@@ -28,9 +28,6 @@ handoffs/
 tests/pdf/node_modules/
 tests/pdf/out/
 tests/coverage/node_modules/
-# Old test location; delete these two lines once no checkout still has pdf/test/
-pdf/test/node_modules/
-pdf/test/out/
 
 # Local tool state, secrets, evidence
 .gstack/

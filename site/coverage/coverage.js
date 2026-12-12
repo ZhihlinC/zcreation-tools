@@ -86,6 +86,7 @@ function nextPhantomId() { return 'p' + (_phantomCounter++); }
 // =============================================================================
 
 const SCHEMA_VERSION = 1;
+const LAYOUT_NAME_MAX = 80;  // same as maxlength on #layout-name in index.html
 const TOOL_VERSION = '1.2.0-beta';
 const SOURCE_URL = 'https://tools.zcreation.art/coverage';
 
@@ -137,8 +138,10 @@ function applyLoadedState(parsed) {
 
   // Metadata: only layoutName round-trips into the editing UI; the other
   // fields are write-only on save, ignored on load (we'll regenerate them).
+  // The name is capped like the input field (maxlength in index.html): it sits ahead of
+  // <meta charset> in a saved file, and a cut inside a surrogate pair drops the pair.
   if (parsed.metadata && typeof parsed.metadata.layoutName === 'string') {
-    next.metadata.layoutName = parsed.metadata.layoutName;
+    next.metadata.layoutName = parsed.metadata.layoutName.slice(0, LAYOUT_NAME_MAX).replace(/[\ud800-\udbff]$/, '');
   }
 
   // Audience.
@@ -3798,7 +3801,8 @@ function triggerDownload(blob, filename) {
 //      existing inline tag on subsequent saves.
 //   3. Same trick for <script src="coverage.js"> → <script id="coverage-script-inline">,
 //      and for <script src="vendor/p5.min.js"> → <script id="p5-inline"> (the
-//      saved file has no external dependency; it renders the 3D view offline).
+//      saved file has no external dependency; it renders the 3D view offline),
+//      followed by the p5 license text in <script id="p5-license" type="text/plain">.
 //   4. Inject / update <script id="coverage-state" type="application/json">.
 //   5. Prepend an HTML comment with metadata (SPEC §10.2) and set <title>.
 // =============================================================================
@@ -3842,6 +3846,16 @@ async function getP5Js() {
   if (inline) return inline.textContent;
   const res = await fetch('vendor/p5.min.js');
   if (!res.ok) throw new Error('p5.min.js fetch failed: ' + res.status);
+  return await res.text();
+}
+
+// The LGPL asks for a copy of the license to travel with the library, so a saved file carries
+// it in its own block right after p5. Read the same way as p5 (document first, then the site).
+async function getP5License() {
+  const inline = document.getElementById('p5-license');
+  if (inline) return inline.textContent;
+  const res = await fetch('vendor/LICENSE-p5js');
+  if (!res.ok) throw new Error('LICENSE-p5js fetch failed: ' + res.status);
   return await res.text();
 }
 
@@ -3904,6 +3918,18 @@ async function buildSelfContainedHtml(state) {
   } else {
     const existing = doc.getElementById('p5-inline');
     if (existing) existing.textContent = p5Text;
+  }
+  // text/plain keeps the browser from running it; the license text contains "<...>" so no <pre>.
+  const p5El = doc.getElementById('p5-inline');
+  if (p5El) {
+    let lic = doc.getElementById('p5-license');
+    if (!lic) {
+      lic = doc.createElement('script');
+      lic.id = 'p5-license';
+      lic.type = 'text/plain';
+      p5El.after(lic);
+    }
+    lic.textContent = escapeInlineScript(await getP5License());
   }
 
   // Inline JS. escapeInlineScript() keeps any "</script" inside the source
@@ -3993,7 +4019,8 @@ function escapeInlineStyle(text) {
 }
 
 function buildMetadataComment(state) {
-  const safe = s => String(s == null ? '' : s).replace(/--/g, '- -');
+  // No two hyphens in a row, so no run of them can ever form "-->" or "--!>" and end the comment early.
+  const safe = s => String(s == null ? '' : s).replace(/-(?=-)/g, '- ');
   const name = safe(state.metadata.layoutName) || '(untitled)';
   return [
     '<!--',

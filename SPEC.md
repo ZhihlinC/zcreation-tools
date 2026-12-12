@@ -12,6 +12,8 @@
   - 下載的 HTML 內嵌 p5.js（每個存檔多約 1 MB），離線開啟時 3D 畫面正常；離線提示只剩 1.2.0 之前存的舊格式檔會遇到（§10.1 第 4 點）。
   - 舊格式存檔（p5 從 CDN 引用）照樣能用「Open HTML」開，資料不變（§10.3）。
   - `/coverage/` 帶 Content-Security-Policy（`script-src 'self'`，不允許行內 script、`<style>` 元素、行內 style 屬性與第三方網域），所以頁面本身不含行內 script、`eval`、`<style>` 元素、`style="…"` 屬性或外部資源（用 DOM 設樣式不受限）。標頭寫在 `site/_headers`，不屬於工具行為。
+  - 下載的 HTML 在 p5 後面帶 LGPL 2.1 授權全文，放在 `<script id="p5-license" type="text/plain">`（§10.1 第 2 點）。
+  - layout 名稱的跳脫修正：註解內任何連續兩個連字號都會被拆開，名稱不能再讓檔頭 HTML comment 提早結束；從檔案載入的名稱截為 80 字元（和輸入欄位上限相同）。
   - 工具版本 `1.2.0-beta`；`schemaVersion` 仍為 1（state 結構沒變）。
 - **1.1.0-beta（2026-11-09）**：2026-11-05 一批修正與後續調整。
   - 平面判定改為「所有點彼此的仰角差 ≤ 2°」，同一高度的單圈環不論高低都算平面（§8.1）；包圍檢查 `ε = sin 1°` 不變（與平面容忍度各自獨立）。
@@ -348,7 +350,7 @@ phantom speaker 完全由使用者手動放置。
 
 1. 將完整 State（§5.5）序列化為 JSON
 2. inline 進一個 self-contained HTML template：
-    - p5.js 以 `<script id="p5-inline">` inline 嵌入（本站 `vendor/p5.min.js` 的原檔，不修改；存檔離線也能顯示 3D，代價是每個檔案多約 1 MB）。p5.js 是 LGPL 2.1：存檔檔頭 comment 註明版本、授權與原始碼位置（§10.2），p5 自成一個獨立的 script 區塊，可以整塊換掉
+    - p5.js 以 `<script id="p5-inline">` inline 嵌入（本站 `vendor/p5.min.js` 的原檔，不修改；存檔離線也能顯示 3D，代價是每個檔案多約 1 MB）。p5.js 是 LGPL 2.1：存檔檔頭 comment 註明版本、授權與原始碼位置（§10.2），p5 自成一個獨立的 script 區塊，可以整塊換掉；LGPL 2.1 授權全文放在它後面的 `<script id="p5-license" type="text/plain">`（來源 `vendor/LICENSE-p5js`，不修改，再存一次時沿用檔內那一份、不會重複）
     - 工具邏輯（coverage.js）inline 嵌入
     - 樣式（coverage.css）inline 嵌入
     - State JSON 嵌入為 `<script id="coverage-state" type="application/json">{...}</script>`

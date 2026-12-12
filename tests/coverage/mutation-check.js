@@ -153,6 +153,23 @@ const M = [
     replace: "  const stateEl = doc.getElementById('p5-inline') && doc.getElementById('coverage-state');\n  if (!stateEl) {\n    throw new Error(\"Couldn't find" },
   { id: 'H-07', what: 'X-Frame-Options removed (pages can be framed)', suite: 'browser', file: 'headers', strict: true, expect: /H-07 \/ cannot be embedded/,
     find: '  X-Frame-Options: DENY\n', replace: '' },
+  // ---- H-10 / H-11 / license block (layout name in the header comment, loaded-name cap, p5 license text)
+  { id: 'H-10', what: 'header comment escaping back to the pair-wise "--" replacement', suite: 'node', strict: true, expect: /H-10 buildMetadataComment/,
+    find: ".replace(/-(?=-)/g, '- ')", replace: ".replace(/--/g, '- -')" },
+  { id: 'H-10', what: 'header comment escaping back to the pair-wise "--" replacement: "x--->" ends the comment in a saved file', suite: 'browser', strict: true, expect: /H-10 the saved file's header comment holds the whole layout name/,
+    find: ".replace(/-(?=-)/g, '- ')", replace: ".replace(/--/g, '- -')" },
+  { id: 'H-11', what: 'loaded layout name not capped', suite: 'node', strict: true, expect: /H-11 a 500-character name from a file is cut/,
+    find: ".slice(0, LAYOUT_NAME_MAX).replace(/[\\ud800-\\udbff]$/, '')", replace: '' },
+  { id: 'H-11', what: 'loaded layout name cut without dropping half a surrogate pair', suite: 'node', strict: true, expect: /H-11 a cut inside a surrogate pair/,
+    find: ".replace(/[\\ud800-\\udbff]$/, '')", replace: '' },
+  { id: 'H-11', what: 'loaded layout name not capped (Open HTML and boot loader)', suite: 'browser', strict: true, expect: /H-11 Open HTML caps the loaded name/,
+    find: ".slice(0, LAYOUT_NAME_MAX).replace(/[\\ud800-\\udbff]$/, '')", replace: '' },
+  { id: 'H-01', what: 'saved file carries no p5 license block', suite: 'browser', strict: true, expect: /H-01 saved file has p5 inline \(once, complete, unmodified\) and its LGPL license text/,
+    find: "const p5El = doc.getElementById('p5-inline');\n  if (p5El) {", replace: "const p5El = null;\n  if (p5El) {" },
+  { id: 'H-02', what: 'license text always fetched, never read from the document (offline re-save breaks)', suite: 'browser', strict: true, expect: /H-02 exportHtml\(\) inside the offline saved file ran/,
+    find: "const inline = document.getElementById('p5-license');\n  if (inline) return inline.textContent;", replace: "const inline = null;\n  if (inline) return inline.textContent;" },
+  { id: 'H-02', what: 're-save adds a second license block instead of updating the first', suite: 'browser', strict: true, expect: /H-02 the re-saved file has p5 and the license text too/,
+    find: "let lic = doc.getElementById('p5-license');", replace: 'let lic = null;' },
 ];
 
 // Applies one mutation spec to its source; returns [env var, temp file].

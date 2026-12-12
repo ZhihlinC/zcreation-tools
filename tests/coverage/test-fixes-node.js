@@ -321,6 +321,8 @@ check('F-19 live title for an unnamed layout', api.layoutTitle('  ') === 'Sound 
   check('H-08 vendor/p5.min.js is p5.js v1.11.0', banner && banner[1] === '1.11.0', p5src.slice(0, 60));
   check('H-08 LICENSE-p5js is the LGPL 2.1 text', /GNU LESSER GENERAL PUBLIC LICENSE\s+Version 2\.1/.test(read(path.join(SITE, 'coverage/vendor/LICENSE-p5js'))));
   check('H-08 inlining leaves p5 byte-for-byte unchanged (escapeInlineScript is the identity on it)', api.escapeInlineScript(p5src) === p5src);
+  const licText = read(path.join(SITE, 'coverage/vendor/LICENSE-p5js'));
+  check('H-08 inlining leaves the license text unchanged too (escapeInlineScript is the identity on it)', api.escapeInlineScript(licText) === licText);
   const note = api.buildMetadataComment({ metadata: { layoutName: 'x', createdAt: '', sourceUrl: '', toolVersion: '' } });
   check('H-08 saved-file header names the bundled p5 version, its license and where to get the source',
     banner && note.includes(`p5.js v${banner[1]}`) && /LGPL 2\.1/.test(note) && note.includes(`github.com/processing/p5.js/tree/v${banner[1]}`), note);
@@ -341,7 +343,36 @@ check('F-19 live title for an unnamed layout', api.layoutTitle('  ') === 'Sound 
   const vendored = read(path.join(SITE, 'coverage/vendor/p5.min.js'));
   const staleP5 = demos.filter(f => p5Body(read(path.join(SITE, 'demo', f))) !== vendored);
   check('H-09 every demo embeds exactly the vendored p5.min.js (re-run regenerate-demos.js after a p5 change)', demos.length === 2 && staleP5.length === 0, staleP5);
+  const licBody = html => { const m = /<script\b[^>]*\bid="p5-license"[^>]*>([\s\S]*?)<\/script>/.exec(html); return m && m[1]; };
+  const licVendored = read(path.join(SITE, 'coverage/vendor/LICENSE-p5js'));
+  const staleLic = demos.filter(f => licBody(read(path.join(SITE, 'demo', f))) !== licVendored);
+  check('H-09 every demo carries exactly the vendored LICENSE-p5js (re-run regenerate-demos.js after a change)', demos.length === 2 && staleLic.length === 0, staleLic);
   check('H-09 control: the same check rejects a file saved before 1.2.0', !selfContained(read(path.join(__dirname, 'fixtures/legacy-cdn-Dolby-Atmos-7.1.4.html'))));
+}
+
+// ---------------------------------------------------------------- H-10 / H-11 a layout name cannot break the saved file
+{
+  // H-10: the header comment of a saved file ends exactly once, at its end, whatever the layout name contains
+  const mk = n => api.buildMetadataComment({ metadata: { layoutName: n, createdAt: '', sourceUrl: '', toolVersion: '' } });
+  const names = ['<!-->', '<!--->', '-->', '--!>', '--', '-', '-'.repeat(80), '\u2014--->', 'x<!--y'];
+  for (let n = 1; n <= 8; n++) for (const tail of ['>', '!>']) names.push('x' + '-'.repeat(n) + tail + '<b id="inj">y</b>');
+  const broken = names.filter(n => {
+    const c = mk(n), body = c.slice(4, -3);
+    return !(c.startsWith('<!--') && c.endsWith('-->') && c.indexOf('-->') === c.length - 3 && !body.includes('--') && !c.includes('--!>'));
+  });
+  check('H-10 buildMetadataComment: for names with runs of 1–8 hyphens before ">" or "!>" (and "<!-->", "<!--") the comment still ends only at its end', broken.length === 0, broken);
+  check('H-10 control: the earlier pair-wise replacement leaves a "-->" in "x--->y"', /-->/.test('x--->y'.replace(/--/g, '- -')));
+  check('H-10 the layout name is still readable in the comment', mk('Atmos 7.1.4 -- test').includes('Layout name: Atmos 7.1.4 - - test'));
+
+  // H-11: a name read from a file is capped like the input (80), whole characters only
+  const load = n => { const a = loadCoverage(); a.applyLoadedState({ schemaVersion: 1, metadata: { layoutName: n } }); return a.STATE.metadata.layoutName; };
+  check('H-11 a 500-character name from a file is cut to its first 80 characters', load('音'.repeat(500)) === '音'.repeat(80), load('音'.repeat(500)).length);
+  check('H-11 names of 80 characters or fewer are left alone', load('a'.repeat(80)) === 'a'.repeat(80) && load('Atmos 7.1.4') === 'Atmos 7.1.4' && load('') === '');
+  const cut = load('a'.repeat(79) + '\u{1F600}');
+  check('H-11 a cut inside a surrogate pair leaves no lone surrogate', cut === 'a'.repeat(79), JSON.stringify(cut));
+  // worst case that the input allows (80 UTF-16 units of 3-byte characters) still leaves <meta charset> inside 1024 bytes
+  const worst = Buffer.byteLength(mk('音'.repeat(80)).concat('\n<!doctype html>\n<html lang="en">\n<head>\n'));
+  check('H-11 with an 80-character CJK name the header comment leaves <meta charset> inside the first 1024 bytes', worst + '<meta charset="utf-8">'.length <= 1024, worst);
 }
 
 summary('node fix tests');

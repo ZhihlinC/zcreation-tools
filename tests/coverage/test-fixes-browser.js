@@ -117,15 +117,17 @@ const download = (page, click) => Promise.all([page.waitForEvent('download', { t
   if (hHtml) {
     const html1 = fs.readFileSync(hSaved, 'utf8');
     const p5src = fs.readFileSync(path.join(ROOT, 'coverage/vendor/p5.min.js'), 'utf8');
+    const licSrc = fs.readFileSync(path.join(ROOT, 'coverage/vendor/LICENSE-p5js'), 'utf8');
     const shape = h => {
       const sc = scriptsOf(h);
       return { inlineP5: sc.filter(x => x.id === 'p5-inline').length, p5Whole: sc.some(x => x.id === 'p5-inline' && x.body === p5src),
+        licenses: sc.filter(x => x.id === 'p5-license').length, licenseWhole: sc.some(x => x.id === 'p5-license' && x.body === licSrc && /type="text\/plain"/.test(x.attrs)),
         order: sc.map(x => x.id).filter(Boolean).join(), externalScripts: sc.filter(x => /\bsrc=/.test(x.attrs)).length };
     };
-    const ORDER = 'p5-inline,coverage-state,coverage-script-inline';
+    const ORDER = 'p5-inline,p5-license,coverage-state,coverage-script-inline';
     const s1 = shape(html1);
-    check('H-01 saved file has p5 inline: once, complete and unmodified, before the state and coverage.js; no <script src> left',
-      s1.inlineP5 === 1 && s1.p5Whole && s1.order === ORDER && s1.externalScripts === 0, s1);
+    check('H-01 saved file has p5 inline (once, complete, unmodified) and its LGPL license text right after it, before the state and coverage.js; no <script src> left',
+      s1.inlineP5 === 1 && s1.p5Whole && s1.licenses === 1 && s1.licenseWhole && s1.order === ORDER && s1.externalScripts === 0, s1);
     const q1 = await sceneOk(hSaved, 'H-01 saved file opened offline from file://', 'CSP 測試');
     const gen2 = path.join(OUT, 'h-gen2.html');
     let dl2 = null;
@@ -135,10 +137,58 @@ const download = (page, click) => Promise.all([page.waitForEvent('download', { t
     await q1.context().close();
     if (dl2) {
       const s2 = shape(fs.readFileSync(gen2, 'utf8'));
-      check('H-02 the re-saved file has p5 inline too: once, complete and unmodified', s2.inlineP5 === 1 && s2.p5Whole && s2.order === ORDER && s2.externalScripts === 0, s2);
+      check('H-02 the re-saved file has p5 and the license text too: one block each, complete and unmodified', s2.inlineP5 === 1 && s2.p5Whole && s2.licenses === 1 && s2.licenseWhole && s2.order === ORDER && s2.externalScripts === 0, s2);
       const q2 = await sceneOk(gen2, 'H-02 file re-saved from the offline saved file, opened offline', 'CSP 測試');
       await q2.context().close();
     }
+  }
+
+  // ===================================================================== H-10 / H-11 a layout name cannot break the saved file
+  // H-10: a name that tries to end the header comment early (it sits in front of the page, as plain text in a comment).
+  // H-11: a name read from a file is capped at what the input allows, so <meta charset> stays inside the first 1024 bytes.
+  {
+    const injName = 'x---><b id="inj">y</b>';
+    const lp = await newPage(browser);
+    await lp.goto(base + '/coverage/');
+    await ready(lp);
+    await lp.fill('#layout-name', injName);
+    const dlI = await download(lp, () => lp.evaluate(() => exportHtml()));
+    const fI = path.join(OUT, 'h10-inj.html');
+    if (dlI) await dlI.saveAs(fI);
+    const htmlI = dlI ? fs.readFileSync(fI, 'utf8') : '';
+    const commentI = /<!--[\s\S]*?-->/.exec(htmlI);   // the first comment of the file is the header
+    check('H-10 the saved file\'s header comment holds the whole layout name and ends after it', !!commentI && commentI[0].includes('Layout name: x- - ->') && commentI[0].includes('This file is fully editable.'), commentI && commentI[0].slice(0, 200));
+    const qI = await newPage(browser, { offline: true });
+    await qI.goto('file://' + fI);
+    await ready(qI).catch(() => {});
+    const infoI = await qI.evaluate(() => ({ injected: !!document.getElementById('inj'), bodyStart: document.body.firstChild && document.body.firstChild.nodeType, name: document.getElementById('layout-name').value }));
+    check('H-10 opened from file://: the name is data, not markup (no #inj element) and the name field holds it unchanged', !infoI.injected && infoI.name === injName, infoI);
+    await qI.context().close();
+
+    // H-11: a hand-edited file with a 500-character name
+    const longName = '音'.repeat(500);
+    const base1 = fs.readFileSync(hSaved || fI, 'utf8');
+    const edited = base1.replace(/("layoutName":\s*)"[^"]*"/, (_, k) => k + JSON.stringify(longName));
+    const fL = path.join(OUT, 'h11-long.html');
+    fs.writeFileSync(fL, edited);
+    check('H-11 control: the hand-edited file really carries the 500-character name', stateOf(edited).metadata.layoutName === longName, stateOf(edited).metadata.layoutName.length);
+    await lp.setInputFiles('#open-html-input', fL);
+    await lp.waitForFunction(() => STATE.metadata.layoutName.length !== 0 && STATE.metadata.layoutName.length !== 22).catch(() => {});
+    const loadedLen = await lp.evaluate(() => STATE.metadata.layoutName.length);
+    check('H-11 Open HTML caps the loaded name at 80 characters', loadedLen === 80, loadedLen);
+    const dlL = await download(lp, () => lp.evaluate(() => exportHtml()));
+    const fL2 = path.join(OUT, 'h11-resaved.html');
+    if (dlL) await dlL.saveAs(fL2);
+    const htmlL = dlL ? fs.readFileSync(fL2, 'utf8') : '';
+    const charsetAt = Buffer.byteLength(htmlL.slice(0, Math.max(0, htmlL.search(/<meta charset/i))));
+    check('H-11 a re-save of that file has <meta charset> inside the first 1024 bytes', /<meta charset/i.test(htmlL) && charsetAt < 1024, charsetAt);
+    // the boot loader of a saved file goes through the same cap
+    const qL = await newPage(browser, { offline: true });
+    await qL.goto('file://' + fL);
+    await ready(qL).catch(() => {});
+    check('H-11 a saved file that is opened (boot loader) shows the capped name too', (await qL.evaluate(() => STATE.metadata.layoutName.length)) === 80);
+    await qL.context().close();
+    await lp.context().close();
   }
 
   // ===================================================================== H-07 mistyped URLs get the styled 404 page

@@ -1,24 +1,18 @@
 // Shared Playwright helpers for the coverage regression tests.
-// Serves the repo root over http, routes the p5 CDN URL to a local copy
-// (P5_LOCAL), and can substitute coverage.js with another file
-// (COVERAGE_JS_OVERRIDE) and coverage/index.html (INDEX_HTML_OVERRIDE) — used by mutation-check.js to prove the browser
-// tests fail on a broken implementation.
+// Serves site/ over http with the headers from site/_headers (CSP, X-Frame-Options, …) and
+// blocks every request that leaves the test server, so the page can only
+// work with what the site itself provides. Every http(s) request is recorded
+// (page.__requests); CSP violations are reported as console errors, which end
+// up in page.__errors. COVERAGE_JS_OVERRIDE / INDEX_HTML_OVERRIDE substitute
+// coverage.js / coverage/index.html and HEADERS_FILE substitutes _headers —
+// used by mutation-check.js to prove the tests fail on a broken implementation.
 'use strict';
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
+const { headersFor } = require('../pdf/serve');
 
 const ROOT = path.resolve(__dirname, '../../site');
-const P5_URL = 'https://cdn.jsdelivr.net/npm/p5@1.11.0/lib/p5.min.js';
-
-function p5Path() {
-  const p = process.env.P5_LOCAL || path.join(__dirname, 'node_modules/p5/lib/p5.min.js');
-  if (!fs.existsSync(p)) {
-    console.error(`p5 not found at ${p}\nrun: cd tests/coverage && npm ci  (or set P5_LOCAL to p5@1.11.0 lib/p5.min.js)`);
-    process.exit(2);
-  }
-  return p;
-}
 
 function serve() {
   const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png' };
@@ -31,25 +25,32 @@ function serve() {
     if (override && p === '/coverage/coverage.js') f = override;
     else if (indexOverride && p === '/coverage/index.html') f = indexOverride;
     else if (!(f === ROOT || f.startsWith(ROOT + path.sep)) || !fs.existsSync(f)) { res.writeHead(404); return res.end(); }
-    res.writeHead(200, { 'content-type': types[path.extname(f)] || 'application/octet-stream' });
+    res.writeHead(200, { ...headersFor(p), 'content-type': types[path.extname(f)] || 'application/octet-stream' });
     fs.createReadStream(f).pipe(res);
   });
   return new Promise(r => srv.listen(0, '127.0.0.1', () => r(srv)));
 }
 
+const LOCAL = /^http:\/\/127\.0\.0\.1[:/]/;
+
+// opts.offline: also block the test server, i.e. no http(s) request gets through
+// (for files opened from file://). opts.locale: navigator.language.
 async function newPage(browser, opts = {}) {
   const ctx = await browser.newContext({
+    locale: opts.locale,
     viewport: opts.viewport || { width: 1440, height: 900 },
     acceptDownloads: true,
     deviceScaleFactor: opts.deviceScaleFactor || 1,
   });
-  if (opts.offline) {
-    await ctx.route('https://cdn.jsdelivr.net/**', r => r.abort('internetdisconnected'));
-  } else {
-    await ctx.route(P5_URL, r => r.fulfill({ path: p5Path(), contentType: 'text/javascript' }));
-  }
+  const requests = [];
+  ctx.on('request', r => { if (/^https?:/.test(r.url())) requests.push(r.url()); });
+  await ctx.route(opts.offline ? /^https?:/ : /^https?:\/\/(?!127\.0\.0\.1[:/])/, r => r.abort('internetdisconnected'));
+  await ctx.addInitScript(() => document.addEventListener('securitypolicyviolation',
+    e => console.error(`CSP violation: ${e.violatedDirective} blocked ${e.blockedURI}`)));
   const page = await ctx.newPage();
   page.__errors = [];
+  page.__requests = requests;
+  page.__thirdParty = () => requests.filter(u => !LOCAL.test(u));
   page.on('pageerror', e => page.__errors.push('pageerror: ' + e.message));
   page.on('console', m => { if (m.type() === 'error') page.__errors.push('console.error: ' + m.text()); });
   page.on('dialog', d => { page.__lastDialog = d.message(); d.accept(); });
@@ -67,6 +68,22 @@ function launch(chromium, opts = {}) {
 const ready = page => page.waitForFunction(() =>
   typeof cam !== 'undefined' && cam && typeof frameCount !== 'undefined' && frameCount > 3);
 
+// Is the 3D scene on the WebGL canvas? redraw() renders synchronously and the
+// drawing buffer is read in the same task (the PNG export relies on that too);
+// a blank canvas has one colour, the scene has dozens.
+const canvasDrawn = page => page.evaluate(() => {
+  if (typeof p5 === 'undefined' || typeof redraw !== 'function') return { p5: typeof p5 !== 'undefined', colours: 0 };
+  redraw();
+  const c = document.querySelector('#canvas-host canvas');
+  if (!c) return { p5: true, colours: 0 };
+  const t = document.createElement('canvas'); t.width = c.width; t.height = c.height;
+  const g = t.getContext('2d'); g.drawImage(c, 0, 0);
+  const d = g.getImageData(0, 0, t.width, t.height).data;
+  const seen = new Set();
+  for (let i = 0; i < d.length; i += 4 * 61) seen.add((d[i] << 16) | (d[i + 1] << 8) | d[i + 2]);
+  return { p5: true, w: c.width, h: c.height, colours: seen.size };
+});
+
 const { makeChecker } = require('./checker');
 
-module.exports = { ROOT, serve, newPage, ready, makeChecker, p5Path, launch };
+module.exports = { ROOT, serve, newPage, ready, canvasDrawn, makeChecker, launch };

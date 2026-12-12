@@ -5,6 +5,10 @@
 // Usage:
 //   node mutation-check.js                 # Node-suite mutations only (fast)
 //   node mutation-check.js --browser       # also browser-suite ones (~2–3 min each, 3 in parallel)
+//
+// An entry may mutate another site file: `file` is 'js' (coverage.js, the default), 'html'
+// (coverage/index.html), 'headers' (_headers) or 'nf' (404.html); `also` lists more mutations
+// applied together. `strict: true` demands that the FIRST failing check is the expected one.
 'use strict';
 const fs = require('fs');
 const os = require('os');
@@ -14,6 +18,15 @@ const { spawn } = require('child_process');
 const ROOT = path.resolve(__dirname, '../../site');
 const JS = fs.readFileSync(path.join(ROOT, 'coverage/coverage.js'), 'utf8');
 const HTML = fs.readFileSync(path.join(ROOT, 'coverage/index.html'), 'utf8');
+const SRC = {
+  js: JS,
+  html: HTML,
+  headers: fs.readFileSync(path.join(ROOT, '_headers'), 'utf8'),
+  nf: fs.readFileSync(path.join(ROOT, '404.html'), 'utf8'),
+};
+const ENV = { js: 'COVERAGE_JS_OVERRIDE', html: 'INDEX_HTML_OVERRIDE', headers: 'HEADERS_FILE', nf: 'NOT_FOUND_FILE' };
+// Replace only the first occurrence (the /coverage/ block comes before /pdf/ in _headers).
+const first = (from, to) => src => src.replace(from, () => to);
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'cov-mut-'));
 
 // Each mutation: id (the guarded fix), what it does, file, find → replace (find must
@@ -95,28 +108,70 @@ const M = [
     find: '  document.title = layoutTitle(STATE.metadata.layoutName);', replace: '' },
   { id: 'F-08', what: 'phantom note removed from the panel', suite: 'browser', file: 'html', expect: /F-08/,
     custom: (src) => src.replace(/\n\s*<p class="panel-note" id="phantoms-note">[^<]*<\/p>/, '') },
+
+  // ---- Hardening (1.2.0): saved files carry p5, headers, 404 page, no third-party requests
+  { id: 'H-06', what: 'X-Frame-Options removed from _headers', suite: 'node', file: 'headers', strict: true, expect: /H-06 every page is served with X-Frame-Options/,
+    find: '  X-Frame-Options: DENY\n', replace: '' },
+  { id: 'H-06', what: 'HSTS removed from _headers', suite: 'node', file: 'headers', strict: true, expect: /H-06 every page is served with Strict-Transport-Security/,
+    find: '  Strict-Transport-Security: max-age=31536000\n', replace: '' },
+  { id: 'H-06', what: 'third-party domain added to the /coverage/ CSP', suite: 'node', file: 'headers', strict: true, expect: /H-06 \/coverage\/ CSP allows no third-party origin/,
+    custom: first("script-src 'self';", "script-src 'self' https://cdn.jsdelivr.net;") },
+  { id: 'H-06', what: "frame-ancestors dropped from the /coverage/ CSP", suite: 'node', file: 'headers', strict: true, expect: /H-06 \/coverage\/ CSP forbids framing/,
+    custom: first("; frame-ancestors 'none'", '') },
+  { id: 'H-06', what: '/coverage/ CSP removed', suite: 'node', file: 'headers', strict: true, expect: /H-06 \/coverage\/ has a CSP/,
+    custom: src => src.replace(/  Content-Security-Policy: default-src 'self'; script-src 'self';[^\n]*\n/, '') },
+  { id: 'H-07', what: '404.html loses noindex', suite: 'node', file: 'nf', strict: true, expect: /H-07 404\.html is noindex/,
+    find: '  <meta name="robots" content="noindex">\n', replace: '' },
+  { id: 'H-07', what: '404.html loads a script from another site', suite: 'node', file: 'nf', strict: true, expect: /H-07 404\.html needs nothing else/,
+    find: '</head>', replace: '  <script src="https://cdn.jsdelivr.net/npm/p5@1.11.0/lib/p5.min.js"></script>\n</head>' },
+  { id: 'H-07', what: '404.html links home with a relative href', suite: 'node', file: 'nf', strict: true, expect: /H-07 404\.html links home with an absolute href/,
+    find: '<a href="/">', replace: '<a href="./">' },
+  { id: 'H-08', what: 'index.html goes back to the p5 CDN', suite: 'node', file: 'html', strict: true, expect: /H-08 \/coverage\/ loads p5 from vendor/,
+    find: '<script src="vendor/p5.min.js" defer></script>', replace: '<script src="https://cdn.jsdelivr.net/npm/p5@1.11.0/lib/p5.min.js" defer></script>' },
+  { id: 'H-08', what: 'saved-file header names another p5 version than the bundled one', suite: 'node', strict: true, expect: /H-08 saved-file header names the bundled p5 version/,
+    find: "'  Includes p5.js v1.11.0 (https://p5js.org/)", replace: "'  Includes p5.js v1.10.0 (https://p5js.org/)" },
+  { id: 'H-01', what: 'Save HTML leaves the p5 <script src> in place instead of inlining it', suite: 'browser', strict: true, expect: /H-01 saved file has p5 inline/,
+    find: '    p5Inline.textContent = p5Text;\n    p5Src.replaceWith(p5Inline);', replace: '    p5Inline.textContent = p5Text;' },
+  { id: 'H-02', what: 'getP5Js ignores the p5 already inside the file (always fetches)', suite: 'browser', strict: true, expect: /H-02/,
+    find: "  const inline = document.getElementById('p5-inline');\n  if (inline) return inline.textContent;", replace: "  const inline = null;\n  if (inline) return inline.textContent;" },
+  { id: 'H-03', what: 'index.html asks the CDN for p5 as well, and the CSP lets it through', suite: 'browser', file: 'html', strict: true, expect: /H-03 loading \/coverage\/ asks for nothing outside/,
+    find: '<script src="vendor/p5.min.js" defer></script>', replace: '<script src="vendor/p5.min.js" defer></script>\n  <script src="https://cdn.jsdelivr.net/npm/p5@1.11.0/lib/p5.min.js" defer></script>',
+    also: [{ file: 'headers', custom: first("script-src 'self';", "script-src 'self' https://cdn.jsdelivr.net;") }] },
+  { id: 'H-04', what: "CSP connect-src 'none' (Save HTML cannot fetch its parts)", suite: 'browser', file: 'headers', strict: true, expect: /H-04 Save HTML works under the CSP/,
+    custom: first("connect-src 'self'", "connect-src 'none'") },
+  { id: 'H-04', what: 'index.html gains an inline script under the CSP (a violation fails the first boot check)', suite: 'browser', file: 'html', strict: true, expect: /boot: no console \/ page errors/,
+    find: '</head>', replace: '  <script>window.__inline = 1;</script>\n</head>' },
+  { id: 'H-05', what: 'Open HTML refuses files without an inline p5 (old format)', suite: 'browser', strict: true, expect: /H-05/,
+    find: "  const stateEl = doc.getElementById('coverage-state');\n  if (!stateEl) {\n    throw new Error(\"Couldn't find",
+    replace: "  const stateEl = doc.getElementById('p5-inline') && doc.getElementById('coverage-state');\n  if (!stateEl) {\n    throw new Error(\"Couldn't find" },
+  { id: 'H-07', what: 'X-Frame-Options removed (pages can be framed)', suite: 'browser', file: 'headers', strict: true, expect: /H-07 \/ cannot be embedded/,
+    find: '  X-Frame-Options: DENY\n', replace: '' },
 ];
 
-function mutate(m) {
-  const src = m.file === 'html' ? HTML : JS;
+// Applies one mutation spec to its source; returns [env var, temp file].
+function mutateOne(spec, label) {
+  const kind = spec.file || 'js';
+  const src = SRC[kind];
   let out;
-  if (m.custom) out = m.custom(src);
+  if (spec.custom) out = spec.custom(src);
   else {
-    const n = src.split(m.find).length - 1;
-    if (n !== 1) throw new Error(`${m.id} "${m.what}": find string occurs ${n}×`);
-    out = src.replace(m.find, () => m.replace);
+    const n = src.split(spec.find).length - 1;
+    if (n !== 1) throw new Error(`${label}: find string occurs ${n}×`);
+    out = src.replace(spec.find, () => spec.replace);
   }
-  if (out === src) throw new Error(`${m.id} "${m.what}": mutation changed nothing`);
-  const f = path.join(TMP, `${m.id}-${Math.random().toString(36).slice(2)}.${m.file === 'html' ? 'html' : 'js'}`);
+  if (out === src) throw new Error(`${label}: mutation changed nothing`);
+  const f = path.join(TMP, `${spec.id || 'm'}-${Math.random().toString(36).slice(2)}.${kind === 'js' ? 'js' : kind === 'headers' ? 'txt' : 'html'}`);
   fs.writeFileSync(f, out);
-  return f;
+  return [ENV[kind], f];
+}
+
+function mutate(m) {
+  return Object.fromEntries([m, ...(m.also || [])].map(spec => mutateOne({ id: m.id, ...spec }, `${m.id} "${m.what}"`)));
 }
 
 function run(m) {
   return new Promise((resolve) => {
-    const f = mutate(m);
-    const env = { ...process.env };
-    if (m.file === 'html') env.INDEX_HTML_OVERRIDE = f; else env.COVERAGE_JS_OVERRIDE = f;
+    const env = { ...process.env, ...mutate(m) };
     const script = m.suite === 'node' ? 'test-fixes-node.js' : 'test-fixes-browser.js';
     const child = spawn(process.execPath, [path.join(__dirname, script)], { env, cwd: __dirname });
     let out = '';
@@ -128,8 +183,9 @@ function run(m) {
       const fails = out.split('\n').filter(l => l.startsWith('FAIL'));
       const crashed = code !== 0 && fails.length === 0;
       const matched = fails.filter(l => m.expect.test(l));
-      const killed = code !== 0 && (matched.length > 0 || crashed);
-      resolve({ m, killed, code, crashed, fails: matched.length ? matched : fails });
+      // strict: the first failing check, not just any, must be the expected one (a crash alone does not count)
+      const killed = code !== 0 && (m.strict ? !!fails[0] && m.expect.test(fails[0]) : (matched.length > 0 || crashed));
+      resolve({ m, killed, code, crashed, fails: m.strict ? fails : (matched.length ? matched : fails) });
     });
   });
 }

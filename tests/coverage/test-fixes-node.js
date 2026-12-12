@@ -275,4 +275,64 @@ check('coverage.js loads without p5 globals (F-10)', true);
 check('F-19 live title for a named layout', api.layoutTitle('工作坊') === '工作坊 — Sound Coverage Sketch');
 check('F-19 live title for an unnamed layout', api.layoutTitle('  ') === 'Sound Coverage Sketch');
 
+// ---------------------------------------------------------------- H-06..H-09 hardening (headers, 404 page, vendored p5, demos)
+// The headers come from site/_headers through the same parser the browser tests
+// use (HEADERS_FILE / INDEX_HTML_OVERRIDE / NOT_FOUND_FILE let mutation-check.js swap a file).
+{
+  const fs = require('fs'), path = require('path');
+  const { headersFor } = require('../pdf/serve');
+  const SITE = path.join(__dirname, '../../site');
+  const read = f => fs.readFileSync(f, 'utf8');
+
+  const pages = ['/', '/coverage/index.html', '/pdf/index.html', '/demo/Dolby-Atmos-7.1.4-coverage-sketch.html', '/no-such-page'];
+  const lacking = (name, want) => pages.filter(p => headersFor(p)[name] !== want);
+  check('H-06 every page is served with X-Frame-Options: DENY', lacking('x-frame-options', 'DENY').length === 0, lacking('x-frame-options', 'DENY'));
+  check('H-06 every page is served with Strict-Transport-Security: max-age=31536000 (no includeSubDomains / preload)',
+    lacking('strict-transport-security', 'max-age=31536000').length === 0, lacking('strict-transport-security', 'max-age=31536000'));
+  check('H-06 every page keeps X-Content-Type-Options: nosniff', lacking('x-content-type-options', 'nosniff').length === 0, lacking('x-content-type-options', 'nosniff'));
+
+  const csp = headersFor('/coverage/index.html')['content-security-policy'] || '';
+  const dirs = Object.fromEntries(csp.split(';').map(d => d.trim().split(/\s+/)).filter(a => a[0]).map(a => [a[0], a.slice(1)]));
+  const foreign = Object.entries(dirs).flatMap(([d, t]) => t.map(x => [d, x]))
+    .filter(([d, t]) => !/^'(self|none)'$/.test(t));
+  check('H-06 /coverage/ has a CSP', csp.length > 0, csp);
+  check('H-06 /coverage/ CSP allows no third-party origin', csp.length > 0 && foreign.length === 0, foreign);
+  check("H-06 /coverage/ CSP: scripts only from 'self' (no inline, no eval)", JSON.stringify(dirs['script-src']) === JSON.stringify(["'self'"]), dirs['script-src']);
+  check("H-06 /coverage/ CSP forbids framing (frame-ancestors 'none')", JSON.stringify(dirs['frame-ancestors']) === JSON.stringify(["'none'"]), dirs['frame-ancestors']);
+  check('H-06 /demo/ saved files get no CSP (they carry inline code)', !headersFor('/demo/x.html')['content-security-policy']);
+
+  // H-07 404.html
+  const nf = read(process.env.NOT_FOUND_FILE || path.join(SITE, '404.html'));
+  check('H-07 404.html is noindex', /<meta name="robots" content="noindex">/.test(nf));
+  check('H-07 404.html links home with an absolute href (it is served at any depth)', /<a href="\/">/.test(nf));
+  check('H-07 404.html needs nothing else: no script, no other link, no external resource',
+    !/<script/i.test(nf) && (nf.match(/\b(src|href)="[^"]*"/g) || []).join() === 'href="/"' && !/https?:\/\//.test(nf), nf.match(/\b(src|href)="[^"]*"/g));
+  check('H-07 404.html says the page was not found', /<title>Page not found/.test(nf) && /<h1>Page not found<\/h1>/.test(nf));
+  check('H-07 404.html is not in the sitemap', !/404/.test(read(path.join(SITE, 'sitemap.xml'))));
+
+  // H-08 vendored p5 + the page that loads it
+  const p5src = read(path.join(SITE, 'coverage/vendor/p5.min.js'));
+  const banner = /^\/\*! p5\.js v(\d+\.\d+\.\d+)/.exec(p5src);
+  check('H-08 vendor/p5.min.js is p5.js v1.11.0', banner && banner[1] === '1.11.0', p5src.slice(0, 60));
+  check('H-08 LICENSE-p5js is the LGPL 2.1 text', /GNU LESSER GENERAL PUBLIC LICENSE\s+Version 2\.1/.test(read(path.join(SITE, 'coverage/vendor/LICENSE-p5js'))));
+  check('H-08 inlining leaves p5 byte-for-byte unchanged (escapeInlineScript is the identity on it)', api.escapeInlineScript(p5src) === p5src);
+  const note = api.buildMetadataComment({ metadata: { layoutName: 'x', createdAt: '', sourceUrl: '', toolVersion: '' } });
+  check('H-08 saved-file header names the bundled p5 version, its license and where to get the source',
+    banner && note.includes(`p5.js v${banner[1]}`) && /LGPL 2\.1/.test(note) && note.includes(`github.com/processing/p5.js/tree/v${banner[1]}`), note);
+  const idx = read(process.env.INDEX_HTML_OVERRIDE || path.join(SITE, 'coverage/index.html'));
+  check('H-08 /coverage/ loads p5 from vendor/', /<script src="vendor\/p5\.min\.js" defer><\/script>/.test(idx));
+  check('H-08 /coverage/ index.html loads no script or stylesheet from another site',
+    !/<(script|link)\b[^>]*\b(src|href)="https?:\/\/(?!tools\.zcreation\.art\/)/.test(idx.replace(/<link rel="canonical"[^>]*>/, '')));
+
+  // H-09 the demos are saved files in the new format (p5.min.js itself mentions a CDN URL in
+  // dead code, so look at <script src>, not at the text)
+  // attributes of the real <script> elements (a body may mention "<script src=…>" in comments; it never contains "</script")
+  const scripts = html => [...html.matchAll(/<script\b([^>]*)>[\s\S]*?<\/script>/g)].map(m => m[1]);
+  const selfContained = html => scripts(html).filter(a => /\bid="p5-inline"/.test(a)).length === 1 && !scripts(html).some(a => /\bsrc="https?:/.test(a));
+  const demos = fs.readdirSync(path.join(SITE, 'demo')).filter(f => f.endsWith('.html'));
+  const notSelfContained = demos.filter(f => !selfContained(read(path.join(SITE, 'demo', f))));
+  check('H-09 every demo carries p5 inline and loads no script from another site', demos.length === 2 && notSelfContained.length === 0, notSelfContained);
+  check('H-09 control: the same check rejects a file saved before 1.2.0', !selfContained(read(path.join(__dirname, 'fixtures/legacy-cdn-Dolby-Atmos-7.1.4.html'))));
+}
+
 summary('node fix tests');

@@ -8,10 +8,11 @@ const fs = require('fs');
 const path = require('path');
 const ROOT = path.resolve(__dirname, '../../site');
 // _headers: "/path/*" lines followed by indented "Name: value" lines.
+// HEADERS_FILE substitutes another file (tests/coverage/mutation-check.js).
 function readHeaders() {
   const rules = [];
   let cur = null;
-  for (const line of fs.readFileSync(path.join(ROOT, '_headers'), 'utf8').split('\n')) {
+  for (const line of fs.readFileSync(process.env.HEADERS_FILE || path.join(ROOT, '_headers'), 'utf8').split('\n')) {
     if (/^\S/.test(line) && !line.startsWith('#')) { cur = { prefix: line.trim().replace(/\*$/, ''), h: {} }; rules.push(cur); }
     else if (cur && /^\s+\S+:/.test(line)) { const i = line.indexOf(':'); cur.h[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim(); }
   }

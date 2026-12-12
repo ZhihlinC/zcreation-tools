@@ -21,12 +21,13 @@ function serve() {
   const override = process.env.COVERAGE_JS_OVERRIDE;
   const indexOverride = process.env.INDEX_HTML_OVERRIDE;
   const srv = http.createServer((req, res) => {
-    let p = decodeURIComponent(req.url.split('?')[0]);
+    let p;
+    try { p = decodeURIComponent(req.url.split('?')[0]); } catch (e) { p = '/%'; }   // malformed escape → 404 page
     if (p.endsWith('/')) p += 'index.html';
     let f = path.join(ROOT, p);
     if (override && p === '/coverage/coverage.js') f = override;
     else if (indexOverride && p === '/coverage/index.html') f = indexOverride;
-    else if (!(f === ROOT || f.startsWith(ROOT + path.sep)) || !fs.existsSync(f)) {
+    else if (!(f === ROOT || f.startsWith(ROOT + path.sep)) || !fs.existsSync(f) || fs.statSync(f).isDirectory()) {
       res.writeHead(404, { ...headersFor(p), 'content-type': types['.html'] });
       return fs.createReadStream(process.env.NOT_FOUND_FILE || path.join(ROOT, '404.html')).pipe(res);
     }

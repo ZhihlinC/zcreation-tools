@@ -167,7 +167,7 @@ const download = (page, click) => Promise.all([page.waitForEvent('download', { t
 
     // H-11: a hand-edited file with a 500-character name
     const longName = '音'.repeat(500);
-    const base1 = fs.readFileSync(hSaved || fI, 'utf8');
+    const base1 = fs.readFileSync(hHtml ? hSaved : fI, 'utf8');   // fall back to the file saved above if the H-04 download did not happen
     const edited = base1.replace(/("layoutName":\s*)"[^"]*"/, (_, k) => k + JSON.stringify(longName));
     const fL = path.join(OUT, 'h11-long.html');
     fs.writeFileSync(fL, edited);

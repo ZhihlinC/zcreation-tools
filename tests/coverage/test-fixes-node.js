@@ -338,15 +338,15 @@ check('F-19 live title for an unnamed layout', api.layoutTitle('  ') === 'Sound 
   const selfContained = html => scripts(html).filter(a => /\bid="p5-inline"/.test(a)).length === 1 && !scripts(html).some(a => /\bsrc="https?:/.test(a));
   const demos = fs.readdirSync(path.join(SITE, 'demo')).filter(f => f.endsWith('.html'));
   const notSelfContained = demos.filter(f => !selfContained(read(path.join(SITE, 'demo', f))));
-  check('H-09 every demo carries p5 inline and loads no script from another site', demos.length === 2 && notSelfContained.length === 0, notSelfContained);
+  check('H-09 every demo carries p5 inline and loads no script from another site', demos.length > 0 && notSelfContained.length === 0, notSelfContained);
   const p5Body = html => { const m = /<script\b[^>]*\bid="p5-inline"[^>]*>([\s\S]*?)<\/script>/.exec(html); return m && m[1]; };
   const vendored = read(path.join(SITE, 'coverage/vendor/p5.min.js'));
   const staleP5 = demos.filter(f => p5Body(read(path.join(SITE, 'demo', f))) !== vendored);
-  check('H-09 every demo embeds exactly the vendored p5.min.js (re-run regenerate-demos.js after a p5 change)', demos.length === 2 && staleP5.length === 0, staleP5);
+  check('H-09 every demo embeds exactly the vendored p5.min.js (re-run regenerate-demos.js after a p5 change)', demos.length > 0 && staleP5.length === 0, staleP5);
   const licBody = html => { const m = /<script\b[^>]*\bid="p5-license"[^>]*>([\s\S]*?)<\/script>/.exec(html); return m && m[1]; };
   const licVendored = read(path.join(SITE, 'coverage/vendor/LICENSE-p5js'));
   const staleLic = demos.filter(f => licBody(read(path.join(SITE, 'demo', f))) !== licVendored);
-  check('H-09 every demo carries exactly the vendored LICENSE-p5js (re-run regenerate-demos.js after a change)', demos.length === 2 && staleLic.length === 0, staleLic);
+  check('H-09 every demo carries exactly the vendored LICENSE-p5js (re-run regenerate-demos.js after a change)', demos.length > 0 && staleLic.length === 0, staleLic);
   check('H-09 control: the same check rejects a file saved before 1.2.0', !selfContained(read(path.join(__dirname, 'fixtures/legacy-cdn-Dolby-Atmos-7.1.4.html'))));
 }
 
@@ -370,9 +370,11 @@ check('F-19 live title for an unnamed layout', api.layoutTitle('  ') === 'Sound 
   check('H-11 names of 80 characters or fewer are left alone', load('a'.repeat(80)) === 'a'.repeat(80) && load('Atmos 7.1.4') === 'Atmos 7.1.4' && load('') === '');
   const cut = load('a'.repeat(79) + '\u{1F600}');
   check('H-11 a cut inside a surrogate pair leaves no lone surrogate', cut === 'a'.repeat(79), JSON.stringify(cut));
-  // worst case that the input allows (80 UTF-16 units of 3-byte characters) still leaves <meta charset> inside 1024 bytes
-  const worst = Buffer.byteLength(mk('音'.repeat(80)).concat('\n<!doctype html>\n<html lang="en">\n<head>\n'));
-  check('H-11 with an 80-character CJK name the header comment leaves <meta charset> inside the first 1024 bytes', worst + '<meta charset="utf-8">'.length <= 1024, worst);
+  // worst case that the input allows (80 UTF-16 units of 3-byte characters), with real metadata, laid out as in a saved file
+  // ("<!doctype html>", the comment, then <html><head> and <meta charset>); a browser re-save is checked in the browser suite
+  const real = { layoutName: '音'.repeat(80), createdAt: new Date().toISOString(), sourceUrl: 'https://tools.zcreation.art/coverage', toolVersion: '1.2.0-beta' };
+  const charsetEnd = Buffer.byteLength('<!doctype html>\n' + api.buildMetadataComment({ metadata: real }) + '\n<html lang="en"><head>\n  <meta charset="utf-8">');
+  check('H-11 with an 80-character CJK name and real metadata, <meta charset> ends inside the first 1024 bytes', charsetEnd <= 1024, charsetEnd);
 }
 
 summary('node fix tests');

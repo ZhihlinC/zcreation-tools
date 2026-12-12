@@ -86,7 +86,7 @@ function nextPhantomId() { return 'p' + (_phantomCounter++); }
 // =============================================================================
 
 const SCHEMA_VERSION = 1;
-const TOOL_VERSION = '1.1.0-beta';
+const TOOL_VERSION = '1.2.0-beta';
 const SOURCE_URL = 'https://tools.zcreation.art/coverage';
 
 // Allowed layer keys — anything outside this whitelist is dropped on load,
@@ -3796,10 +3796,11 @@ function triggerDownload(blob, filename) {
 //   2. Replace <link rel="stylesheet" href="coverage.css"> with an inline
 //      <style id="coverage-style-inline"> on the first save, or update the
 //      existing inline tag on subsequent saves.
-//   3. Same trick for <script src="coverage.js"> → <script id="coverage-script-inline">.
+//   3. Same trick for <script src="coverage.js"> → <script id="coverage-script-inline">,
+//      and for <script src="vendor/p5.min.js"> → <script id="p5-inline"> (the
+//      saved file has no external dependency; it renders the 3D view offline).
 //   4. Inject / update <script id="coverage-state" type="application/json">.
 //   5. Prepend an HTML comment with metadata (SPEC §10.2) and set <title>.
-// p5.js stays as an external CDN script — keeps the file small.
 // =============================================================================
 
 function serializeState() {
@@ -3831,6 +3832,16 @@ async function getCoverageCss() {
   if (inline) return inline.textContent;
   const res = await fetch('coverage.css');
   if (!res.ok) throw new Error('coverage.css fetch failed: ' + res.status);
+  return await res.text();
+}
+
+// p5 is read from the document first (a saved file carries it inline), so a
+// re-save from inside a saved file works offline; the live tool fetches its own copy.
+async function getP5Js() {
+  const inline = document.getElementById('p5-inline');
+  if (inline) return inline.textContent;
+  const res = await fetch('vendor/p5.min.js');
+  if (!res.ok) throw new Error('p5.min.js fetch failed: ' + res.status);
   return await res.text();
 }
 
@@ -3880,6 +3891,19 @@ async function buildSelfContainedHtml(state) {
   } else {
     const existing = doc.getElementById('coverage-style-inline');
     if (existing) existing.textContent = cssText;
+  }
+
+  // Inline p5 (before coverage.js in document order, as in the live page).
+  const p5Text = escapeInlineScript(await getP5Js());
+  const p5Src = doc.querySelector('script[src*="p5.min.js"]');
+  if (p5Src) {
+    const p5Inline = doc.createElement('script');
+    p5Inline.id = 'p5-inline';
+    p5Inline.textContent = p5Text;
+    p5Src.replaceWith(p5Inline);
+  } else {
+    const existing = doc.getElementById('p5-inline');
+    if (existing) existing.textContent = p5Text;
   }
 
   // Inline JS. escapeInlineScript() keeps any "</script" inside the source
@@ -3978,6 +4002,10 @@ function buildMetadataComment(state) {
     '  Generated at: ' + safe(state.metadata.createdAt),
     '  Source: ' + safe(state.metadata.sourceUrl),
     '  Tool version: ' + safe(state.metadata.toolVersion),
+    '',
+    '  Includes p5.js v1.11.0 (https://p5js.org/), unmodified, licensed under the GNU LGPL 2.1',
+    '  (https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html). Source: https://github.com/processing/p5.js/tree/v1.11.0',
+    '  It sits in its own script block (id p5-inline); replace that block to use another copy.',
     '',
     '  This file is fully editable.',
     '  Open it in a modern browser, or upload it back to the source URL to continue editing.',
@@ -4223,8 +4251,9 @@ function installAddDialogs() {
 // =============================================================================
 
 window.addEventListener('DOMContentLoaded', () => {
-  // p5.js comes from a CDN (SPEC §10.1). If it didn't load — typically a
-  // saved file opened offline — say so in the middle of the screen instead
+  // p5.js ships with the page and with every saved file (SPEC §10.1). If it
+  // still isn't there — typically a file saved before 1.2.0, which loads p5
+  // from a CDN, opened offline — say so in the middle of the screen instead
   // of leaving a silent blank scene. Everything else (panels,
   // lists, Layout Health) runs without p5.
   if (typeof p5 === 'undefined') {

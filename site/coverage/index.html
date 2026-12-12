@@ -16,15 +16,16 @@
   <meta property="og:image:alt" content="Sound Coverage Sketch — 32-channel dome layout in 3D coverage view.">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="stylesheet" href="coverage.css">
-  <script src="https://cdn.jsdelivr.net/npm/p5@1.11.0/lib/p5.min.js" defer></script>
+  <script src="vendor/p5.min.js" defer></script>
   <script src="coverage.js" defer></script>
 </head>
 <body>
 
   <main id="canvas-host" aria-label="3D scene"></main>
 
-  <!-- Shown by coverage.js when p5.js could not be loaded (e.g. a saved file
-       opened offline). Panels keep working without p5. -->
+  <!-- Shown by coverage.js when p5.js could not be loaded (e.g. a file saved
+       before 1.2.0, which loads p5 from a CDN, opened offline). Panels keep
+       working without p5. -->
   <div id="offline-notice" role="status" hidden>
     <p>The 3D view needs an internet connection to load p5.js. Your layout data in this file is intact — reconnect and reload to see the scene.</p>
   </div>

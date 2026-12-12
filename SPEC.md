@@ -7,6 +7,12 @@
 
 ## 變更紀錄 / Changelog
 
+- **1.2.0-beta（2026-12-12）**：p5.js 改由本站自己提供，存檔把它一起內嵌，離線也能顯示 3D。
+  - p5.js 1.11.0 放在 `site/coverage/vendor/p5.min.js`（原檔不改，授權檔同目錄）；`/coverage/` 不再連任何第三方網域（§10.1）。
+  - 下載的 HTML 內嵌 p5.js（每個存檔多約 1 MB），離線開啟時 3D 畫面正常；離線提示只剩 1.2.0 之前存的舊格式檔會遇到（§10.1 第 4 點）。
+  - 舊格式存檔（p5 從 CDN 引用）照樣能用「Open HTML」開，資料不變（§10.3）。
+  - `/coverage/` 帶 Content-Security-Policy（`script-src 'self'`，不允許行內 script、行內 style 屬性與第三方網域）；實作上不可以再加行內 script、`eval`、`style="…"` 屬性或外部資源（用 DOM 設樣式不受限）。標頭寫在 `site/_headers`，不屬於工具行為。
+  - 工具版本 `1.2.0-beta`；`schemaVersion` 仍為 1（state 結構沒變）。
 - **1.1.0-beta（2026-11-09）**：2026-11-05 一批修正與後續調整。
   - 平面判定改為「所有點彼此的仰角差 ≤ 2°」，同一高度的單圈環不論高低都算平面（§8.1）；包圍檢查 `ε = sin 1°` 不變（與平面容忍度各自獨立）。
   - 移除 `surround ring` 標籤（§8.3）；dispersion angle 中文統一為「擴散角」、`Pulkki-VBAP` 統一寫法；中文定位語首句沿用原版（§2）。
@@ -157,7 +163,7 @@
     layoutName: string,
     createdAt: string,    // ISO 8601
     sourceUrl: 'https://tools.zcreation.art/coverage',
-    toolVersion: string   // 工具版本，例如 "1.1.0-beta"
+    toolVersion: string   // 工具版本，例如 "1.2.0-beta"
   },
   audience: Audience,
   speakers: Speaker[],
@@ -342,14 +348,14 @@ phantom speaker 完全由使用者手動放置。
 
 1. 將完整 State（§5.5）序列化為 JSON
 2. inline 進一個 self-contained HTML template：
-    - p5.js 從 CDN 引用（保留外部依賴是為了檔案小）
+    - p5.js 以 `<script id="p5-inline">` inline 嵌入（本站 `vendor/p5.min.js` 的原檔，不修改；存檔離線也能顯示 3D，代價是每個檔案多約 1 MB）。p5.js 是 LGPL 2.1：存檔檔頭 comment 註明版本、授權與原始碼位置（§10.2），p5 自成一個獨立的 script 區塊，可以整塊換掉
     - 工具邏輯（coverage.js）inline 嵌入
     - 樣式（coverage.css）inline 嵌入
     - State JSON 嵌入為 `<script id="coverage-state" type="application/json">{...}</script>`
     - inline 的 JS／CSS 會把 `</script`、`<!--`（JS）與 `</style`（CSS）跳脫，避免原始碼裡出現這些字串時把 `<script>`／`<style>` 提早結束
 3. 觸發瀏覽器下載（檔名：`{layoutName}-coverage-sketch.html` 或 `untitled-coverage-sketch.html`）
     - 檔名只移除檔案系統真正不允許的字元（`\ / : * ? " < > |`、控制字元）與開頭的點，空白換成 `-`；**保留中文、日文、帶重音的字母等 Unicode 字元**（例：`工作坊 7.1.4` → `工作坊-7.1.4-coverage-sketch.html`）
-4. p5.js 走 CDN，所以離線開啟存檔時 3D 畫面無法顯示。這時畫面中央顯示：`The 3D view needs an internet connection to load p5.js. Your layout data in this file is intact — reconnect and reload to see the scene.` 面板、清單與 Layout Health 不依賴 p5，照常運作
+4. 存檔自帶 p5.js，離線開啟時 3D 畫面照常顯示。只有 1.2.0 之前存的舊格式檔（p5 從 CDN 引用）離線開啟時 p5 載不進來，這時畫面中央顯示：`The 3D view needs an internet connection to load p5.js. Your layout data in this file is intact — reconnect and reload to see the scene.` 面板、清單與 Layout Health 不依賴 p5，照常運作
 
 ### 10.2 下載出 HTML 的特性 / Properties of Saved HTML
 
@@ -363,6 +369,10 @@ phantom speaker 完全由使用者手動放置。
       Generated at: {ISO 8601 timestamp}
       Source: https://tools.zcreation.art/coverage
       Tool version: {toolVersion}
+
+      Includes p5.js v1.11.0 (https://p5js.org/), unmodified, licensed under the GNU LGPL 2.1
+      (https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html). Source: https://github.com/processing/p5.js/tree/v1.11.0
+      It sits in its own script block (id p5-inline); replace that block to use another copy.
 
       This file is fully editable.
       Open it in a modern browser, or upload it back to the source URL to continue editing.
@@ -379,7 +389,7 @@ phantom speaker 完全由使用者手動放置。
 「Open from HTML」按鈕：
 
 1. 接受 `.html` 檔案
-2. 讀取檔案內容、用 regex / DOMParser 找到 `<script id="coverage-state">` 區塊
+2. 讀取檔案內容、用 regex / DOMParser 找到 `<script id="coverage-state">` 區塊（只讀這一塊，所以 1.2.0 之前存的舊格式檔——p5 從 CDN 引用——同樣能開，資料不變）
 3. 解析 JSON、驗證 `schemaVersion === 1`
 4. **先重設成預設 state，再套用檔案內容**（檔案裡沒有的欄位用預設值，不會留下前一份 layout 的資料），進入編輯模式；live 工具的分頁標題跟著改成 `{layoutName} — Sound Coverage Sketch`
 5. **不悄悄改值**：欄位**不存在**時用預設值（不提示）；欄位**有值但驗證不過**（例如 `"x": "5"`、`NaN`、超出範圍的擴散角）時同樣換成預設值，但開檔成功後必須在開檔訊息的位置跳一行英文提示（`{N}` 為被換掉的值的數量；`{names}` 為受影響的 speaker／phantom 名稱，觀眾席尺寸受影響時寫 `audience`，去重、最多列 5 個，超過接 `, and K more`；名稱為空字串或全空白時顯示 `(unnamed)`，多顆去重成一項）：

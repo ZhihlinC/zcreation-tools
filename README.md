@@ -32,8 +32,8 @@ Built and maintained by [Zhih-Lin Chen](https://zcreation.art) alongside a July 
 
 ## Stack
 
-- Vanilla HTML + JavaScript + [p5.js](https://p5js.org/) (CDN). No build pipeline, no framework, no npm install.
-- Self-contained downloads: every saved layout is a single HTML file with the editing UI inlined.
+- Vanilla HTML + JavaScript + [p5.js](https://p5js.org/) 1.11.0, served from this site (`site/coverage/vendor/`), so the tool contacts no third-party domain. No build pipeline, no framework, no npm install.
+- Self-contained downloads: every saved layout is a single HTML file with the editing UI and p5.js inlined (about 1.3 MB), so it opens, 3D view included, with no network.
 - Hosted on Cloudflare Pages; only the `site/` folder is published.
 - Design spec: [SPEC.md](./SPEC.md) (Chinese body with English headings + key terms — the spec is the single source of truth and contains the full standards-alignment caveats).
 
@@ -46,7 +46,7 @@ The published site is `site/` (serve it locally with `cd site && python3 -m http
 
 ## Feedback (beta)
 
-This is in **v1.1.0-beta**. If a sketched layout surprises you — health panel warns about something it shouldn't, or misses something it should, or wording is confusing — please [open an issue](../../issues). Beta feedback shapes v1.
+This is in **v1.2.0-beta**. If a sketched layout surprises you — health panel warns about something it shouldn't, or misses something it should, or wording is confusing — please [open an issue](../../issues). Beta feedback shapes v1.
 
 Known scope limits (intentional, see [SPEC §16](./SPEC.md)):
 
@@ -56,4 +56,4 @@ Known scope limits (intentional, see [SPEC §16](./SPEC.md)):
 
 ## License
 
-[MIT](./LICENSE).
+[MIT](./LICENSE). The bundled libraries keep their own licenses: p5.js is LGPL-2.1 ([`site/coverage/vendor/LICENSE-p5js`](site/coverage/vendor/LICENSE-p5js)); the PDF tool's libraries are in `site/pdf/vendor/`.

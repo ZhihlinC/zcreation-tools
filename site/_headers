@@ -16,10 +16,12 @@
 # /<tool>/* block; paths here are site paths (no site/ prefix).
 #
 # The /coverage/ CSP allows no third-party origin (p5 is served from
-# /coverage/vendor/), no inline script and no inline style attribute (the tool
-# sets styles through the DOM, which a CSP does not restrict). It does not
-# apply to /demo/ (saved files, which carry their code inline). tests/coverage
-# serves these headers to the browser tests.
+# /coverage/vendor/), no inline script, no <style> element and no style="..."
+# attribute (the tool sets styles through the DOM, which a CSP does not
+# restrict). A 404 under /coverage/ gets this CSP too, so 404.html links
+# /404.css instead of styling itself inline. It does not apply to /demo/
+# (saved files, which carry their code inline). tests/coverage serves these
+# headers to the browser tests.
 /coverage/*
   Cache-Control: no-cache
   Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'

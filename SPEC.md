@@ -11,7 +11,7 @@
   - p5.js 1.11.0 放在 `site/coverage/vendor/p5.min.js`（原檔不改，授權檔同目錄）；`/coverage/` 不再連任何第三方網域（§10.1）。
   - 下載的 HTML 內嵌 p5.js（每個存檔多約 1 MB），離線開啟時 3D 畫面正常；離線提示只剩 1.2.0 之前存的舊格式檔會遇到（§10.1 第 4 點）。
   - 舊格式存檔（p5 從 CDN 引用）照樣能用「Open HTML」開，資料不變（§10.3）。
-  - `/coverage/` 帶 Content-Security-Policy（`script-src 'self'`，不允許行內 script、行內 style 屬性與第三方網域），所以頁面本身不含行內 script、`eval`、`style="…"` 屬性或外部資源（用 DOM 設樣式不受限）。標頭寫在 `site/_headers`，不屬於工具行為。
+  - `/coverage/` 帶 Content-Security-Policy（`script-src 'self'`，不允許行內 script、`<style>` 元素、行內 style 屬性與第三方網域），所以頁面本身不含行內 script、`eval`、`<style>` 元素、`style="…"` 屬性或外部資源（用 DOM 設樣式不受限）。標頭寫在 `site/_headers`，不屬於工具行為。
   - 工具版本 `1.2.0-beta`；`schemaVersion` 仍為 1（state 結構沒變）。
 - **1.1.0-beta（2026-11-09）**：2026-11-05 一批修正與後續調整。
   - 平面判定改為「所有點彼此的仰角差 ≤ 2°」，同一高度的單圈環不論高低都算平面（§8.1）；包圍檢查 `ε = sin 1°` 不變（與平面容忍度各自獨立）。

@@ -438,6 +438,50 @@
     const s = Math.min(D.w / w, D.h / h);
     return { D, s, ox: (D.w - w * s) / 2, oy: (D.h - h * s) / 2 };
   }
+  // ---- pictures → A4 pages ----
+  const IMAGE_MARGIN_MM = 10; // left, right and top; the strip below the picture is for notes
+  const IMAGE_DPI = 300;      // most pixels kept per printed inch; a smaller picture keeps what it has
+  // Where an upright picture of w × h pixels goes on a portrait page of
+  // `paper` (points): as wide as the page less the side margins, at the top;
+  // only when that runs past the bottom margin is it scaled down to fit (and
+  // centred). x and y are from the page's top left, in points. px is the size
+  // to keep the pixels at: the printed size at IMAGE_DPI, never more than it has.
+  function imagePlace(w, h, paper = paperPt('A4')) {
+    if (!(w > 0 && h > 0)) throw new Error(`bad picture size ${w}x${h}`);
+    const m = IMAGE_MARGIN_MM * 72 / 25.4;
+    let pw = paper.w - 2 * m, ph = pw * h / w;
+    if (ph > paper.h - 2 * m) { ph = paper.h - 2 * m; pw = ph * w / h; }
+    const k = Math.min(1, pw / 72 * IMAGE_DPI / w);
+    return { x: (paper.w - pw) / 2, y: m, w: pw, h: ph, px: { w: Math.max(1, Math.round(w * k)), h: Math.max(1, Math.round(h * k)) } };
+  }
+  // items: [{ jpeg, w, h }] — the JPEG bytes (already upright, flattened onto
+  // white, sized by imagePlace) and the picture's own upright pixel size.
+  // One A4 page per picture.
+  async function imagesToPdf(PDFLib, items) {
+    const doc = await PDFLib.PDFDocument.create();
+    const paper = paperPt('A4');
+    for (const it of items) {
+      const at = imagePlace(it.w, it.h, paper);
+      const img = await doc.embedJpg(it.jpeg);
+      doc.addPage([paper.w, paper.h]).drawImage(img, { x: at.x, y: paper.h - at.y - at.h, width: at.w, height: at.h });
+    }
+    return doc.save();
+  }
+  // What an added file is: by extension; with none, by the type the browser gave.
+  const KIND_BY_EXT = new Map(Object.entries({ jpg: 'image', jpeg: 'image', png: 'image', webp: 'image', gif: 'image', bmp: 'image' }));
+  const KIND_BY_TYPE = new Map(Object.entries({
+    'image/jpeg': 'image', 'image/png': 'image', 'image/webp': 'image', 'image/gif': 'image', 'image/bmp': 'image',
+  }));
+  function fileKind(name, type) {
+    if (/\.pdf$/i.test(name) || type === 'application/pdf') return 'pdf';
+    const ext = /\.([^./\\]+)$/.exec(name);
+    return (ext ? KIND_BY_EXT.get(ext[1].toLowerCase()) : KIND_BY_TYPE.get(type)) || 'other';
+  }
+  // File names in a batch of pictures: digits compare as numbers (2 before 10),
+  // case and accents do not matter; names that tie that way keep a fixed order.
+  const nameOrder = new Intl.Collator('zh-Hant-TW', { numeric: true, sensitivity: 'base' });
+  const compareNames = (a, b) => nameOrder.compare(a, b) || (a < b ? -1 : a > b ? 1 : 0);
+
   // 縮放至紙張: each page (as shown — rotation, adjustments, shapes already
   // in it) is embedded whole and drawn scaled to fit and centred on a new
   // page of that paper size; the new page keeps the rotation, so the
@@ -489,7 +533,7 @@
     return { status: 'ok', doc, task };
   }
 
-  const api = { PAPERS, paperPt, paperFit, COLORS, RRECT_RADIUS, geom, displayToPdf, rectToPdf, pageGeom, sanitizeSource, contentNames, countPageObjects, roundedRectPath, assemble, openSource };
+  const api = { PAPERS, paperPt, paperFit, IMAGE_DPI, imagePlace, imagesToPdf, fileKind, compareNames, COLORS, RRECT_RADIUS, geom, displayToPdf, rectToPdf, pageGeom, sanitizeSource, contentNames, countPageObjects, roundedRectPath, assemble, openSource };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.PdfAssemble = api;
 })(typeof self !== 'undefined' ? self : this);

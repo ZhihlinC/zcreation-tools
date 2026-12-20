@@ -1,9 +1,13 @@
-// Generates the sample PDFs in fixtures/. Run once; the output is committed.
-//   npm install && node make-fixtures.js
-// Every page carries a text marker (e.g. "A2") so tests can check page order.
+// Generates the sample PDFs in fixtures/ and the sample pictures in
+// fixtures/images/. Run once; the output is committed.
+//   npm install && node make-fixtures.js          # both
+//   node make-fixtures.js images                  # pictures only (macOS: needs sips)
+// Every PDF page carries a text marker (e.g. "A2") so tests can check page order.
 'use strict';
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
+const { execFileSync } = require('child_process');
 const PDFLib = require('../../site/pdf/vendor/pdf-lib.min.js');
 const Cantoo = require('@cantoo/pdf-lib'); // only for encryption, which pdf-lib 1.17.1 cannot write
 const { PDFDocument, StandardFonts, PDFName, PDFNumber, PDFArray, PDFString, PDFHexString, rgb } = PDFLib;
@@ -165,7 +169,108 @@ async function encrypted(name, opts) {
   console.log('wrote', name);
 }
 
+// ---- pictures ----
+// Every picture is the same four-colour test card: stored top-left red, top-right
+// green, bottom-left blue, bottom-right yellow, so a turned or mirrored copy
+// shows which way it went. JPEG comes from macOS (sips); the
+// EXIF block is written by hand, so orientation and a made-up GPS position are
+// exactly what the tests say they are.
+const IMG = path.join(OUT, 'images');
+const CARD = { tl: [230, 30, 30], tr: [30, 170, 60], bl: [40, 80, 230], br: [250, 210, 20] };
+
+function crc32(buf) {
+  let r = 0xffffffff;
+  for (const b of buf) { r ^= b; for (let k = 0; k < 8; k++) r = r & 1 ? 0xedb88320 ^ (r >>> 1) : r >>> 1; }
+  return (r ^ 0xffffffff) >>> 0;
+}
+function pngChunk(type, data) {
+  const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
+  const body = Buffer.concat([Buffer.from(type), data]);
+  const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(body));
+  return Buffer.concat([len, body, crc]);
+}
+// opts.alpha: a fn(quadrant) → 0..255 makes an RGBA PNG
+function cardPng(w, h, opts = {}) {
+  const bpp = opts.alpha ? 4 : 3;
+  const raw = Buffer.alloc((w * bpp + 1) * h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const q = (y < h / 2 ? 't' : 'b') + (x < w / 2 ? 'l' : 'r');
+      const o = y * (w * bpp + 1) + 1 + x * bpp;
+      CARD[q].forEach((v, i) => { raw[o + i] = v; });
+      if (opts.alpha) raw[o + 3] = opts.alpha(q);
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = opts.alpha ? 6 : 2;
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), pngChunk('IHDR', ihdr), pngChunk('IDAT', zlib.deflateSync(raw)), pngChunk('IEND', Buffer.alloc(0))]);
+}
+
+// A big-endian EXIF block (the APP1 payload): Orientation, and with opts.gps a GPS IFD.
+const GPS = { marker: 'ZCTEST-GPS-25N01-121E33', lat: [[25, 1], [1, 1], [5933, 100]], lon: [[121, 1], [33, 1], [5677, 100]] };
+function exifBlock({ orientation = 1, gps = false }) {
+  const u16 = v => { const b = Buffer.alloc(2); b.writeUInt16BE(v); return b; };
+  const u32 = v => { const b = Buffer.alloc(4); b.writeUInt32BE(v); return b; };
+  const entry = (tag, type, count, value) => Buffer.concat([u16(tag), u16(type), u32(count), value]);
+  const rationals = list => Buffer.concat(list.flatMap(([n, d]) => [u32(n), u32(d)]));
+  const n0 = gps ? 2 : 1;
+  const ifd0Size = 2 + n0 * 12 + 4;
+  const gpsAt = 8 + ifd0Size;
+  const ifd0 = [entry(0x0112, 3, 1, Buffer.concat([u16(orientation), u16(0)]))];
+  if (gps) ifd0.push(entry(0x8825, 4, 1, u32(gpsAt)));
+  let tail = Buffer.alloc(0);
+  if (gps) {
+    const nGps = 5, gpsIfdSize = 2 + nGps * 12 + 4;
+    let dataAt = gpsAt + gpsIfdSize;
+    const area = Buffer.concat([Buffer.from('ASCII\0\0\0'), Buffer.from(GPS.marker)]);
+    const lat = rationals(GPS.lat), lon = rationals(GPS.lon);
+    const gpsEntries = [
+      entry(0x0001, 2, 2, Buffer.from('N\0\0\0')),
+      entry(0x0002, 5, 3, u32(dataAt)),
+      entry(0x0003, 2, 2, Buffer.from('E\0\0\0')),
+      entry(0x0004, 5, 3, u32(dataAt + lat.length)),
+      entry(0x001c, 7, area.length, u32(dataAt + lat.length + lon.length)),
+    ];
+    tail = Buffer.concat([u16(nGps), ...gpsEntries, u32(0), lat, lon, area]);
+  }
+  return Buffer.concat([Buffer.from('Exif\0\0'), Buffer.from('MM'), u16(42), u32(8), u16(n0), ...ifd0, u32(0), tail]);
+}
+// the picture's own APP1 (if any) replaced by `exif`, placed right after SOI
+function jpegWithExif(jpeg, exif) {
+  const keep = [];
+  let i = 2;
+  while (i < jpeg.length && jpeg[i] === 0xff && jpeg[i + 1] !== 0xda) {
+    const len = jpeg.readUInt16BE(i + 2);
+    const isExif = jpeg[i + 1] === 0xe1 && jpeg.toString('latin1', i + 4, i + 8) === 'Exif';
+    if (!isExif) keep.push(jpeg.subarray(i, i + 2 + len));
+    i += 2 + len;
+  }
+  const app1 = Buffer.alloc(4); app1.writeUInt16BE(0xffe1); app1.writeUInt16BE(exif.length + 2, 2);
+  return Buffer.concat([jpeg.subarray(0, 2), app1, exif, ...keep, jpeg.subarray(i)]);
+}
+
+function imageFixtures() {
+  if (process.platform !== 'darwin') { console.log('skipped pictures: they are made with macOS sips'); return; }
+  fs.mkdirSync(IMG, { recursive: true });
+  const tmp = fs.mkdtempSync(path.join(require('os').tmpdir(), 'pdf-img-'));
+  const write = (name, buf) => { fs.writeFileSync(path.join(IMG, name), buf); console.log('wrote images/' + name); };
+  const sips = (...args) => execFileSync('sips', args, { stdio: 'ignore' });
+  const toJpeg = png => { fs.writeFileSync(path.join(tmp, 'c.png'), png); sips('-s', 'format', 'jpeg', '-s', 'formatOptions', '90', path.join(tmp, 'c.png'), '--out', path.join(tmp, 'c.jpg')); return fs.readFileSync(path.join(tmp, 'c.jpg')); };
+  const card = cardPng(120, 80);
+  const base = toJpeg(card);
+  for (let o = 1; o <= 8; o++) write(`exif-${o}.jpg`, jpegWithExif(base, exifBlock({ orientation: o })));
+  write('gps.jpg', jpegWithExif(base, exifBlock({ orientation: 1, gps: true })));
+  write('alpha.png', cardPng(120, 80, { alpha: q => (q === 'tr' ? 0 : q === 'br' ? 128 : 255) }));
+  const big = toJpeg(cardPng(4032, 3024));
+  write('photo-4032x3024.jpg', big);
+  write('photo-4032x3024-exif6.jpg', jpegWithExif(big, exifBlock({ orientation: 6 }))); // shown as 3024 wide, 4032 tall
+  write('tall-4000x6000.png', cardPng(4000, 6000));
+  write('small-300x200.png', cardPng(300, 200));
+  fs.rmSync(tmp, { recursive: true, force: true });
+}
+
 (async () => {
+  if (process.argv[2] === 'images') return imageFixtures();
   await save('a4-portrait.pdf', await doc([1, 2, 3].map(i => ({ size: A4, mark: 'A' + i }))));
   await save('a4-landscape.pdf', await doc([1, 2].map(i => ({ size: [A4[1], A4[0]], mark: 'B' + i }))));
   await save('b4.pdf', await doc([{ size: B4, mark: 'C1' }]));
@@ -184,4 +289,5 @@ async function encrypted(name, opts) {
   await save('broken-page-tree.pdf', await brokenTreeDoc());
   await encrypted('encrypted-user.pdf', { userPassword: 'open', ownerPassword: 'owner' });
   await encrypted('encrypted-owner-only.pdf', { userPassword: '', ownerPassword: 'owner', permissions: { modifying: false } });
+  imageFixtures();
 })().catch(e => { console.error(e); process.exit(1); });

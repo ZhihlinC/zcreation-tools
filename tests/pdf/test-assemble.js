@@ -383,6 +383,86 @@ async function testValidation() {
   }
 }
 
+// ---- pictures → A4 pages ----
+const mm = pt => pt * 25.4 / 72;
+// Where each sample goes, worked out by hand (mm, from the page's top left):
+// [pixels w, h] → [width, height, x, top]. The rule: 190 mm wide (210 less 1 cm
+// each side), 1 cm from the top; only if that runs past 277 mm tall is it
+// shrunk to 277 mm and centred.
+const PLACE = [
+  [[4032, 3024], [190, 142.5, 10, 10]],
+  [[3024, 4032], [190, 253.333, 10, 10]],
+  [[2000, 3000], [184.667, 277, 12.667, 10]],
+  [[1170, 2532], [127.998, 277, 41.001, 10]],
+  [[1000, 1000], [190, 190, 10, 10]],
+  [[300, 200], [190, 126.667, 10, 10]],
+];
+// the images a pdf.js operator list paints, as boxes in user space (points)
+function drawnImages(pdfjs, ol) {
+  const OPS = Object.fromEntries(Object.entries(pdfjs.OPS).map(([k, v]) => [v, k]));
+  let ctm = [1, 0, 0, 1, 0, 0];
+  const stack = [], out = [];
+  const mul = (m, n) => [m[0] * n[0] + m[1] * n[2], m[0] * n[1] + m[1] * n[3], m[2] * n[0] + m[3] * n[2], m[2] * n[1] + m[3] * n[3], m[4] * n[0] + m[5] * n[2] + n[4], m[4] * n[1] + m[5] * n[3] + n[5]];
+  ol.fnArray.forEach((fn, i) => {
+    const op = OPS[fn];
+    if (op === 'save') stack.push(ctm);
+    else if (op === 'restore') ctm = stack.pop();
+    else if (op === 'transform') ctm = mul(ol.argsArray[i], ctm);
+    else if (op === 'paintImageXObject') out.push({ x: ctm[4], y: ctm[5], w: ctm[0], h: ctm[3] });
+  });
+  return out;
+}
+async function testPictures() {
+  const tol = 0.05;
+  for (const [[w, h], [bw, bh, bx, by]] of PLACE) {
+    const p = A.imagePlace(w, h);
+    const got = [mm(p.w), mm(p.h), mm(p.x), mm(p.y)];
+    check(`picture ${w}x${h}: size and position`, [bw, bh, bx, by].every((v, i) => Math.abs(v - got[i]) <= tol), got.map(v => v.toFixed(3)).join(' ') + ' vs ' + [bw, bh, bx, by].join(' '));
+  }
+  // the pixels kept: printed size at 300 dpi, never more than the picture has
+  for (const [[w, h], [pw, ph]] of [[[4032, 3024], [2244, 1683]], [[4000, 6000], [2181, 3272]], [[300, 200], [300, 200]], [[1000, 1000], [1000, 1000]]]) {
+    const px = A.imagePlace(w, h).px;
+    check(`picture ${w}x${h}: kept as ${pw}x${ph}`, Math.abs(px.w - pw) <= 1 && Math.abs(px.h - ph) <= 1, JSON.stringify(px));
+  }
+  // another paper size is used, not a fixed A4
+  const b4 = A.imagePlace(1000, 1000, A.paperPt('B4'));
+  check('picture on B4: 237 mm wide, 1 cm in', Math.abs(mm(b4.w) - 237) <= tol && Math.abs(mm(b4.x) - 10) <= tol, `${mm(b4.w)} ${mm(b4.x)}`);
+  let threw = false;
+  try { A.imagePlace(0, 100); } catch (e) { threw = true; }
+  check('picture of no size is refused', threw);
+
+  // file names: numbers by value, case ignored, ties in a fixed order
+  const sorted = names => [...names].sort(A.compareNames).join();
+  check('sort: 2 before 10, case ignored', sorted(['IMG_10', 'img_1', 'IMG_2']) === 'img_1,IMG_2,IMG_10', sorted(['IMG_10', 'img_1', 'IMG_2']));
+  check('sort: a name that differs only in case has a fixed place', sorted(['a', 'A']) === 'A,a' && sorted(['A', 'a']) === 'A,a');
+  check('sort: Chinese names with numbers', sorted(['第10題.jpg', '第2題.jpg', '第1題.jpg']) === '第1題.jpg,第2題.jpg,第10題.jpg', sorted(['第10題.jpg', '第2題.jpg', '第1題.jpg']));
+
+  // what a file is
+  for (const [name, type, want] of [
+    ['a.pdf', 'application/pdf', 'pdf'], ['A.PDF', '', 'pdf'], ['noext', 'application/pdf', 'pdf'],
+    ['a.jpg', 'image/jpeg', 'image'], ['a.JPEG', '', 'image'], ['a.png', '', 'image'], ['a.webp', '', 'image'], ['a.gif', '', 'image'], ['a.bmp', '', 'image'],
+    ['noext', 'image/png', 'image'],
+    ['a.avif', 'image/avif', 'other'], ['a.svg', 'image/svg+xml', 'other'], ['a.tiff', 'image/tiff', 'other'], ['a.txt', 'text/plain', 'other'],
+    ['a.constructor', '', 'other'], ['noext', '', 'other'],
+    ['a.png', 'image/heic', 'image'], // a name with an extension is judged by it
+  ]) check(`file kind: ${name} (${type || 'no type'}) is ${want}`, A.fileKind(name, type) === want, A.fileKind(name, type));
+
+  // a PDF of pictures: one A4 page each, the picture where imagePlace says
+  const jpeg = new Uint8Array(fs.readFileSync(path.join(FIX, 'images', 'exif-1.jpg')));
+  const bytes = await A.imagesToPdf(PDFLib, PLACE.map(([[w, h]]) => ({ jpeg, w, h })));
+  const doc = await open(bytes);
+  check('pictures PDF: one page each', doc.numPages === PLACE.length, doc.numPages);
+  for (let i = 0; i < doc.numPages; i++) {
+    const page = await doc.getPage(i + 1);
+    const [bw, bh, bx, by] = PLACE[i][1];
+    const imgs = drawnImages(pdfjs, await page.getOperatorList());
+    const view = page.view;
+    check(`pictures PDF p${i + 1}: A4 portrait`, Math.abs(mm(view[2] - view[0]) - 210) <= tol && Math.abs(mm(view[3] - view[1]) - 297) <= tol, view.join());
+    const g = imgs[0] && [mm(imgs[0].w), mm(imgs[0].h), mm(imgs[0].x), mm(view[3] - imgs[0].y - imgs[0].h)];
+    check(`pictures PDF p${i + 1}: one picture, where the table puts it`, imgs.length === 1 && [bw, bh, bx, by].every((v, k) => Math.abs(v - g[k]) <= tol), g && g.map(v => v.toFixed(3)).join(' '));
+  }
+}
+
 (async () => {
   pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
   await testDisplayToPdf();
@@ -399,6 +479,7 @@ async function testValidation() {
   await testGeometryGuard();
   await testOpenSource();
   await testValidation();
+  await testPictures();
   console.log(`${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(2); });

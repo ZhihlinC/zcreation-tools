@@ -134,6 +134,12 @@ async function main() {
     await rasterGateUnevenTest(browser, base);
     await uploadProgressTest(browser, base);
     await bigScrollTest(browser, base);
+    await pictureLayoutTest(browser, base, pdfjs);
+    await pictureOrientationTest(browser, base);
+    await pictureGroupTest(browser, base);
+    await pictureKindsTest(browser, base);
+    await pictureFlowTest(browser, base, pdfjs);
+    await pictureFreezeTest(browser, base);
   } finally {
     await browser.close();
     srv.close();
@@ -1272,6 +1278,369 @@ async function bigScroll(browser, base, step) {
   check(`step ${step}: scroll p95 frame < 100 ms`, stats.p95 < 100, stats.p95);
   fs.writeFileSync(path.join(OUT, `scroll-stats-step${step}.json`), JSON.stringify({ loadMs, drawnBefore, drawnAfter, ...stats, cpus: os.cpus().length }, null, 2));
   await pg.close();
+}
+
+// ---------------------------------------------------------------------------
+// Pictures (圖片): every picture becomes one A4 page of a PDF made on upload.
+// Test card pictures: stored top-left red, top-right green, bottom-left blue,
+// bottom-right yellow (make-fixtures.js), so a turned copy shows which way.
+// ---------------------------------------------------------------------------
+const IMG = f => path.join(FIX, 'images', f);
+const PL = require('../../site/pdf/vendor/pdf-lib.min.js');
+const CARD = { red: [230, 30, 30], green: [30, 170, 60], blue: [40, 80, 230], yellow: [250, 210, 20] };
+// EXIF orientation → colours of the upright picture's top-left, top-right,
+// bottom-left, bottom-right (worked out from the EXIF spec's eight cases)
+const UPRIGHT = {
+  1: ['red', 'green', 'blue', 'yellow'], 2: ['green', 'red', 'yellow', 'blue'], 3: ['yellow', 'blue', 'green', 'red'], 4: ['blue', 'yellow', 'red', 'green'],
+  5: ['red', 'blue', 'green', 'yellow'], 6: ['blue', 'red', 'yellow', 'green'], 7: ['yellow', 'green', 'blue', 'red'], 8: ['green', 'yellow', 'red', 'blue'],
+};
+// where the 120×80 card sits on the A4 page, mm: [x1, y1, x2, y2]. Landscape
+// (orientations 1–4): 190 mm wide. Portrait (5–8) would be 285 mm tall, so it
+// is shrunk to 277 and centred.
+const BOX_LANDSCAPE = [10, 10, 200, 136.667], BOX_PORTRAIT = [12.667, 10, 197.333, 287];
+const cornersOf = ([x1, y1, x2, y2], inset = 8) => [[x1 + inset, y1 + inset], [x2 - inset, y1 + inset], [x1 + inset, y2 - inset], [x2 - inset, y2 - inset]];
+const mmOf = pt => pt * 25.4 / 72;
+
+// colours of S.pages[index] as pdf.js draws it (A4 at 2 px per pt), at points given in mm from the page's top left
+async function samplePage(pg, index, ptsMm) {
+  return pg.evaluate(async ({ index, pts }) => {
+    const { S, renderPage } = window.__pdfTool;
+    const p = S.pages[index];
+    const page = await S.sources.get(p.src).doc.getPage(p.index + 1);
+    const cv = document.createElement('canvas');
+    await renderPage(page, { rot: 0 }, 2, cv);
+    const k = 2 * 72 / 25.4, g = cv.getContext('2d');
+    return pts.map(([x, y]) => Array.from(g.getImageData(Math.round(x * k), Math.round(y * k), 1, 1).data.slice(0, 3)));
+  }, { index, pts: ptsMm });
+}
+const sourceBytes = (pg, n = 0) => pg.evaluate(n => {
+  const b = [...window.__pdfTool.S.sources.values()][n].bytes;
+  let s = '';
+  for (let i = 0; i < b.length; i += 8192) s += String.fromCharCode.apply(null, b.subarray(i, i + 8192));
+  return btoa(s);
+}, n).then(b64 => new Uint8Array(Buffer.from(b64, 'base64')));
+// every object of a PDF as text (object streams opened), to search for a key
+async function objectsText(bytes) {
+  const doc = await PL.PDFDocument.load(bytes);
+  return doc.context.enumerateIndirectObjects().map(([, o]) => (o.dict ? o.dict.toString() : o.toString())).join('\n');
+}
+// per page: the picture's box (mm: width, height, x, top) and the pixel size it was kept at
+async function pictureBoxes(pdfjs, bytes) {
+  const doc = await pdfjs.getDocument({ data: bytes.slice(), verbosity: 0 }).promise;
+  const OPS = Object.fromEntries(Object.entries(pdfjs.OPS).map(([k, v]) => [v, k]));
+  const out = [];
+  for (let n = 1; n <= doc.numPages; n++) {
+    const page = await doc.getPage(n);
+    const ol = await page.getOperatorList();
+    let ctm = [1, 0, 0, 1, 0, 0];
+    const stack = [], found = [];
+    const mul = (m, k) => [m[0] * k[0] + m[1] * k[2], m[0] * k[1] + m[1] * k[3], m[2] * k[0] + m[3] * k[2], m[2] * k[1] + m[3] * k[3], m[4] * k[0] + m[5] * k[2] + k[4], m[4] * k[1] + m[5] * k[3] + k[5]];
+    for (let i = 0; i < ol.fnArray.length; i++) {
+      const op = OPS[ol.fnArray[i]];
+      if (op === 'save') stack.push(ctm);
+      else if (op === 'restore') ctm = stack.pop();
+      else if (op === 'transform') ctm = mul(ol.argsArray[i], ctm);
+      else if (op === 'paintImageXObject') {
+        const im = await new Promise(r => page.objs.get(ol.argsArray[i][0], r));
+        found.push({ mm: [mmOf(ctm[0]), mmOf(ctm[3]), mmOf(ctm[4]), mmOf(page.view[3] - ctm[5] - ctm[3])], px: [im.width, im.height] });
+      }
+    }
+    const vp = page.getViewport({ scale: 1 }); // as shown: /Rotate applied
+    out.push({ size: [mmOf(vp.width), mmOf(vp.height)], images: found });
+  }
+  return out;
+}
+const waitPages = (pg, n) => pg.waitForFunction(n => window.__pdfTool.S.pages.length === n, n, { timeout: 60000 });
+const errorsText = pg => pg.textContent('#errors');
+const idx = (names, n) => names.indexOf(n);
+
+// Sizes, kept pixels, white background, no location, orientation of a big photo
+async function pictureLayoutTest(browser, base, pdfjs) {
+  const pg = await newPage(browser, base);
+  const files = ['photo-4032x3024.jpg', 'tall-4000x6000.png', 'small-300x200.png', 'photo-4032x3024-exif6.jpg', 'alpha.png', 'gps.jpg'];
+  await pg.setInputFiles('#file-input', files.map(IMG));
+  await waitPages(pg, 6);
+  check('six pictures are one group of six pages', await pg.evaluate(() => window.__pdfTool.S.order.length) === 1 && await pg.evaluate(() => [...window.__pdfTool.S.sources.values()][0].name) === '圖片（6 張）');
+  const names = await pg.evaluate(() => [...window.__pdfTool.S.sources.values()][0].fileNames);
+  const bytes = await sourceBytes(pg);
+  const boxes = await pictureBoxes(pdfjs, bytes);
+  const near1 = (a, b, e) => a.every((v, i) => Math.abs(v - b[i]) <= e);
+  // [file, expected mm box (width, height, x, top), expected kept pixels]
+  for (const [f, mm, px] of [
+    ['photo-4032x3024.jpg', [190, 142.5, 10, 10], [2244, 1683]],
+    ['tall-4000x6000.png', [184.667, 277, 12.667, 10], [2181, 3272]],
+    ['small-300x200.png', [190, 126.667, 10, 10], [300, 200]],
+    ['photo-4032x3024-exif6.jpg', [190, 253.333, 10, 10], [2244, 2992]],
+  ]) {
+    const b = boxes[idx(names, f)];
+    check(`${f}: A4 page, one picture`, b && near1(b.size, [210, 297], 0.1) && b.images.length === 1, JSON.stringify(b));
+    check(`${f}: placed ${mm.join(' × ')}`, b && b.images[0] && near1(b.images[0].mm, mm, 0.05), b && b.images[0] && b.images[0].mm.map(v => v.toFixed(3)).join(' '));
+    check(`${f}: kept at ${px.join('×')} pixels`, b && b.images[0] && near1(b.images[0].px, px, 1), b && b.images[0] && b.images[0].px.join('×'));
+  }
+  // the big photo stored sideways (orientation 6) is shown upright: blue, red / yellow, green
+  const big = idx(names, 'photo-4032x3024-exif6.jpg');
+  const bigColors = await samplePage(pg, big, cornersOf([10, 10, 200, 263.333]));
+  check('big photo with orientation 6 is upright after the resize', ['blue', 'red', 'yellow', 'green'].every((c, i) => close(bigColors[i], CARD[c], 30)), JSON.stringify(bigColors));
+
+  // transparency: flattened onto white, and no soft mask left in the file
+  const alpha = idx(names, 'alpha.png');
+  const alphaPng = fs.readFileSync(IMG('alpha.png'));
+  const rawAlpha = require('zlib').inflateSync(Buffer.concat((() => { const parts = []; let o = 8; while (o < alphaPng.length) { const len = alphaPng.readUInt32BE(o), type = alphaPng.toString('latin1', o + 4, o + 8); if (type === 'IDAT') parts.push(alphaPng.subarray(o + 8, o + 8 + len)); o += 12 + len; } return parts; })()));
+  check('control: alpha.png is RGBA and has transparent and half-transparent pixels', alphaPng[25] === 6 && rawAlpha.includes(0) && rawAlpha.includes(128), `colour type ${alphaPng[25]}`);
+  const embedded = await PL.PDFDocument.create();
+  await embedded.embedPng(new Uint8Array(alphaPng));
+  check('control: embedding the PNG as it is leaves a /SMask', /\/SMask/.test(await objectsText(await embedded.save())));
+  check('picture group: no /SMask anywhere', !/\/SMask/.test(await objectsText(bytes)));
+  const [clear, half, solid] = await samplePage(pg, alpha, [[160, 30], [160, 110], [30, 30]]); // top-right: transparent, bottom-right: half, top-left: red
+  check('transparent part is white', close(clear, [255, 255, 255], 12), clear);
+  check('half-transparent part is blended with white', close(half, [252, 232, 137], 30), half);
+  check('opaque part keeps its colour', close(solid, CARD.red, 30), solid);
+
+  // location: the made-up GPS block is in the picture, and nowhere in the output
+  const gpsIn = fs.readFileSync(IMG('gps.jpg'));
+  const lat = Buffer.alloc(24);
+  [[25, 1], [1, 1], [5933, 100]].forEach(([n, d], i) => { lat.writeUInt32BE(n, i * 8); lat.writeUInt32BE(d, i * 8 + 4); });
+  check('control: the sample has the GPS marker, the latitude and an Exif block', gpsIn.includes('ZCTEST-GPS-25N01-121E33') && gpsIn.includes(lat) && gpsIn.includes('Exif'));
+  const latestDl = await download(pg, 'pictures-original.pdf');
+  const out = fs.readFileSync(latestDl.file);
+  for (const [label, buf] of [['source PDF', Buffer.from(bytes)], ['downloaded PDF', out]]) {
+    check(`${label}: no GPS marker, no latitude, no Exif`, !buf.includes('ZCTEST-GPS') && !buf.includes(lat) && !buf.includes('Exif'));
+  }
+  check('downloaded PDF: no /SMask either', !/\/SMask/.test(await objectsText(new Uint8Array(out))));
+  check('download name from the first picture', latestDl.suggested === `${names[0].replace(/\.[^.]+$/, '')}-整理.pdf`, latestDl.suggested);
+  check('no page errors (picture layout)', pg.errors.length === 0, pg.errors.join(' | '));
+  await pg.close();
+}
+
+// EXIF orientation 1–8 as JPEG: every picture is shown upright
+async function pictureOrientationTest(browser, base) {
+  const pg = await newPage(browser, base);
+  const jpgs = [1, 2, 3, 4, 5, 6, 7, 8].map(o => `exif-${o}.jpg`);
+  await pg.setInputFiles('#file-input', jpgs.map(IMG));
+  await waitPages(pg, 8);
+  for (let o = 1; o <= 8; o++) {
+    const box = o <= 4 ? BOX_LANDSCAPE : BOX_PORTRAIT;
+    const colors = await samplePage(pg, o - 1, cornersOf(box));
+    check(`JPEG orientation ${o} is upright`, UPRIGHT[o].every((c, i) => close(colors[i], CARD[c], 30)), `${JSON.stringify(colors)} want ${UPRIGHT[o].join()}`);
+  }
+  check('no page errors (orientation)', pg.errors.length === 0, pg.errors.join(' | '));
+  await pg.close();
+}
+
+// Order, grouping, undo and every place a picture group shows a name
+async function pictureGroupTest(browser, base) {
+  const pg = await newPage(browser, base, 1);
+  const png = fs.readFileSync(IMG('small-300x200.png'));
+  const pic = name => ({ name, mimeType: 'image/png', buffer: png });
+  // what the loading card shows while it works
+  await pg.evaluate(() => {
+    window.__seen = new Set();
+    new MutationObserver(() => {
+      for (const el of document.querySelectorAll('.card.loading')) window.__seen.add(el.querySelector('.src').textContent + ' | ' + el.querySelector('.stage').textContent.replace(/\d+\/(\d+)/, 'n/$1'));
+    }).observe(document.body, { subtree: true, childList: true, characterData: true });
+  });
+  // the PDF is listed in the middle of the pictures: it still comes first
+  await pg.setInputFiles('#file-input', [pic('IMG_10.png'), pic('img_1.png'), { name: 'a4-portrait.pdf', mimeType: 'application/pdf', buffer: fs.readFileSync(fx('a4-portrait.pdf')) }, pic('IMG_2.png'), pic('ABCDEFGHIJKLMNOPQRST.png')]);
+  await waitPages(pg, 3 + 4);
+  const seen = await pg.evaluate(() => [...window.__seen]);
+  check('loading card shows 圖片（4 張） and 轉換圖片 n/4', seen.includes('圖片（4 張） | 轉換圖片 n/4'), seen.join(' ; '));
+  const srcs = () => pg.evaluate(() => window.__pdfTool.S.order.map(id => { const s = window.__pdfTool.S.sources.get(id); return [s.name, s.fileNames && s.fileNames.join()]; }));
+  const st = await srcs();
+  check('PDF first, the pictures after it as one group', st.length === 2 && st[0][0] === 'a4-portrait.pdf' && st[1][0] === '圖片（4 張）', JSON.stringify(st));
+  check('pictures sorted by name: numbers by value, case ignored', st[1][1] === 'ABCDEFGHIJKLMNOPQRST.png,img_1.png,IMG_2.png,IMG_10.png', st[1][1]);
+  // step 1
+  const picId = await pg.evaluate(() => window.__pdfTool.S.order[1]);
+  const grp = pg.locator(`#groups .group[data-src="${picId}"]`);
+  const tile = i => grp.locator('.tile').nth(i);
+  check('step 1 group name', await grp.locator('.gname').textContent() === '圖片（4 張）');
+  check('step 1 group tooltip names the first picture', await grp.locator('.gname').getAttribute('title') === '圖片（4 張），第一張 ABCDEFGHIJKLMNOPQRST.png', await grp.locator('.gname').getAttribute('title'));
+  check('a PDF group tooltip is just its name', await pg.locator('#groups .group').nth(0).locator('.gname').getAttribute('title') === 'a4-portrait.pdf');
+  await tile(1).click();
+  check('step 1 preview label is the file name', await pg.textContent('#pv-label') === 'img_1.png', await pg.textContent('#pv-label'));
+  await tile(1).locator('input').click();
+  check('un-ticked: preview label adds （未選）', await pg.textContent('#pv-label') === 'img_1.png（未選）', await pg.textContent('#pv-label'));
+  await pg.keyboard.press('Control+z');
+  check('single tick: undo label is 不選 <file name>', await toastText(pg) === '已復原：不選 img_1.png', await toastText(pg));
+  await tile(0).click();
+  await tile(2).locator('input').click({ modifiers: ['Shift'] });
+  await pg.keyboard.press('Control+z');
+  check('range: undo label counts pictures', await toastText(pg) === '已復原：不選 圖片（4 張） 第 1～3 張', await toastText(pg));
+  await grp.locator('[data-all="0"]').click();
+  await pg.keyboard.press('Control+z');
+  check('全不選: undo label', await toastText(pg) === '已復原：全不選 圖片（4 張）', await toastText(pg));
+  await grp.locator('[data-move="-1"]').click();
+  check('moving the group: toast uses its name', (await toastText(pg)).includes('已把「圖片（4 張）」上移'), await toastText(pg));
+  await pg.keyboard.press('Control+z');
+  // step 2
+  await pg.click('#step2-tab');
+  check('step 2 thumbnail: file name without extension, cut to 14 characters', await cardAt(pg, 3).locator('.src').textContent() === 'ABCDEF…NOPQRST', await cardAt(pg, 3).locator('.src').textContent());
+  check('step 2 thumbnail: no 第 N 頁', await cardAt(pg, 4).locator('.src').textContent() === 'img_1' && await cardAt(pg, 5).locator('.src').textContent() === 'IMG_2');
+  check('step 2 thumbnail tooltip: the full file name', await cardAt(pg, 3).getAttribute('title') === 'ABCDEFGHIJKLMNOPQRST.png', await cardAt(pg, 3).getAttribute('title'));
+  check('a PDF page keeps its label and tooltip', await cardAt(pg, 0).locator('.src').textContent() === 'a4-portrait · 第 1 頁' && await cardAt(pg, 0).getAttribute('title') === 'a4-portrait.pdf 第 1 頁');
+  await cardAt(pg, 5).click();
+  await pg.waitForFunction(() => document.getElementById('pv-label').textContent.includes('IMG_2'));
+  check('step 2 preview label: 第 k 頁 · <file name>', await pg.textContent('#pv-label') === '第 6 頁 · IMG_2.png', await pg.textContent('#pv-label'));
+  check('download after a PDF is named after the PDF', (await download(pg, 'names-1.pdf')).suggested === 'a4-portrait-合併.pdf');
+  await pg.click('#step1-tab');
+  await grp.locator('[data-move="-1"]').click();
+  await pg.click('#step2-tab');
+  check('download starting with a picture is named after it', (await download(pg, 'names-2.pdf')).suggested === 'ABCDEFGHIJKLMNOPQRST-合併.pdf');
+  check('no page errors (picture group)', pg.errors.length === 0, pg.errors.join(' | '));
+  await pg.close();
+
+  // adding a batch is one undo step
+  const pg2 = await newPage(browser, base);
+  await pg2.setInputFiles('#file-input', [pic('b.png'), pic('a.png')]);
+  await waitPages(pg2, 2);
+  await pg2.keyboard.press('Control+z');
+  check('one Ctrl+Z removes the whole picture group', await pg2.evaluate(() => window.__pdfTool.S.order.length + window.__pdfTool.S.pages.length) === 0);
+  check('undo label of the add: 加入 圖片（2 張）', await toastText(pg2) === '已復原：加入 圖片（2 張）', await toastText(pg2));
+  check('no page errors (picture undo)', pg2.errors.length === 0, pg2.errors.join(' | '));
+  await pg2.close();
+}
+
+// What each kind of file does (the table in the handoff's B), and the file picker's accept list
+const TINY = {
+  webp: 'UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==',
+  gif: 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',
+  bmp: 'Qk06AAAAAAAAADYAAAAoAAAAAQAAAAEAAAABABgAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAA/wAAAA==',
+};
+async function pictureKindsTest(browser, base) {
+  const pg = await newPage(browser, base);
+  check('file picker accepts PDF, the picture types and HEIC', await pg.getAttribute('#file-input', 'accept') === 'application/pdf,.pdf,image/jpeg,image/png,image/webp,image/gif,image/bmp,.jpg,.jpeg,.png,.webp,.gif,.bmp,.heic,.heif');
+  const png = fs.readFileSync(IMG('small-300x200.png'));
+  const f = (name, mimeType, buffer) => ({ name, mimeType, buffer });
+  const ok = Buffer.from(TINY.bmp, 'base64');
+  await pg.setInputFiles('#file-input', [
+    f('PHOTO.PNG', '', png),                                  // upper case extension
+    f('noextension', 'image/png', png),                       // no extension: the type decides
+    f('tiny.webp', 'image/webp', Buffer.from(TINY.webp, 'base64')),
+    f('tiny.gif', 'image/gif', Buffer.from(TINY.gif, 'base64')),
+    f('tiny.bmp', 'image/bmp', ok),
+    f('broken.jpg', 'image/jpeg', Buffer.from('this is not a picture')),
+    f('notes.txt', 'text/plain', Buffer.from('text')),
+    f('photo.avif', 'image/avif', Buffer.from('x')),
+    f('drawing.svg', 'image/svg+xml', Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>')),
+    f('scan.tiff', 'image/tiff', Buffer.from('x')),
+    f('noextension-nothing', '', Buffer.from('x')),
+  ]);
+  await waitPages(pg, 5);
+  await pg.waitForSelector('#errors:not([hidden])');
+  const t = await errorsText(pg);
+  const other = n => `${n}：不是 PDF，也不是支援的圖片（JPG、PNG、HEIC 等）`;
+  for (const n of ['notes.txt', 'photo.avif', 'drawing.svg', 'scan.tiff', 'noextension-nothing']) check(`${n}: not a PDF, not a supported picture`, t.includes(other(n)), t);
+  check('a picture the browser cannot read: its own message', t.includes('broken.jpg：無法讀取這張圖片（可以把檔案交給提供這個工具的人看看）'), t);
+  check('the other pictures of the batch were added', await pg.evaluate(() => window.__pdfTool.S.pages.length) === 5 && await pg.evaluate(() => [...window.__pdfTool.S.sources.values()][0].name) === '圖片（5 張）');
+  check('the group lists exactly the readable files', await pg.evaluate(() => [...window.__pdfTool.S.sources.values()][0].fileNames.sort().join()) === 'PHOTO.PNG,noextension,tiny.bmp,tiny.gif,tiny.webp', await pg.evaluate(() => [...window.__pdfTool.S.sources.values()][0].fileNames.join()));
+  check('no page errors (kinds)', pg.errors.length === 0, pg.errors.join(' | '));
+  await pg.close();
+  // a file with nothing readable adds no group
+  const pg2 = await newPage(browser, base);
+  await pg2.setInputFiles('#file-input', [f('a.jpg', 'image/jpeg', Buffer.from('x')), f('b.png', 'image/png', Buffer.from('y'))]);
+  await pg2.waitForSelector('#errors:not([hidden])');
+  await pg2.waitForFunction(() => !document.querySelector('.card.loading'));
+  const t2 = await errorsText(pg2);
+  check('only unreadable pictures: both reported, no group, no loading card left', t2.includes('a.jpg：無法讀取這張圖片') && t2.includes('b.png：無法讀取這張圖片') && await pg2.evaluate(() => window.__pdfTool.S.order.length) === 0, t2);
+  await pg2.close();
+}
+
+// Pictures as pages like any other: turn one, draw a box on another, download
+// the original and the 300 dpi version
+async function pictureFlowTest(browser, base, pdfjs) {
+  const pg = await newPage(browser, base);
+  await pg.setInputFiles('#file-input', ['photo-4032x3024.jpg', 'small-300x200.png', 'tall-4000x6000.png'].map(IMG));
+  await waitPages(pg, 3);
+  // page 2 (the small picture) turned right; page 1 gets a red box in the empty strip below the picture
+  await cardAt(pg, 1).click();
+  await pg.keyboard.press('r');
+  await cardAt(pg, 0).dblclick();
+  await editorReady(pg);
+  await setStyle(pg, { tool: 'rect', fill: 'red', stroke: null });
+  await dragPts(pg, 100, 500, 300, 600);
+  await pg.keyboard.press('Escape');
+  const hm = x => x / 25.4 * 72;
+  for (const dpi of [0, 300]) {
+    const { file, suggested } = await download(pg, `pictures-flow-${dpi}.pdf`, dpi, 60000);
+    const label = dpi ? '300 dpi' : 'original';
+    check(`${label}: no error box`, !(await pg.isVisible('#errors')), await errorsText(pg));
+    check(`${label}: file name`, suggested === `photo-4032x3024-整理${dpi ? '-圖片300dpi' : ''}.pdf`, suggested);
+    const doc = await pdfjs.getDocument({ data: new Uint8Array(fs.readFileSync(file)), verbosity: 0 }).promise;
+    check(`${label}: three pages`, doc.numPages === 3, doc.numPages);
+    const sizes = [];
+    for (let n = 1; n <= 3; n++) { const vp = (await doc.getPage(n)).getViewport({ scale: 1 }); sizes.push([mmOf(vp.width), mmOf(vp.height)].map(v => Math.round(v))); }
+    check(`${label}: A4 portrait, the turned page landscape`, JSON.stringify(sizes) === JSON.stringify([[210, 297], [297, 210], [210, 297]]), JSON.stringify(sizes));
+    // PDFKit (macOS) draws the file: picture corners and the box, where the preview puts them
+    const frac = (page, x, y) => ({ page, x: x / (page === 2 ? 297 : 210), y: y / (page === 2 ? 210 : 297) });
+    const kit = pdfkitColors(file, [
+      frac(1, 14, 14), frac(1, 196, 14), frac(1, 14, 148), frac(1, 196, 148),   // photo: red, green / blue, yellow
+      { page: 1, x: 200 / 595.28, y: 550 / 841.89 }, { page: 1, x: 400 / 595.28, y: 550 / 841.89 }, // box (display pt), beside it
+      frac(2, 283, 14), frac(2, 283, 196), frac(2, 165, 14), frac(2, 165, 196), // turned: red top right, green bottom right, blue top left, yellow bottom left
+      frac(3, 17, 14), frac(3, 193, 14), frac(3, 17, 283), frac(3, 193, 283),   // tall: red, green / blue, yellow
+    ]);
+    if (kit) {
+      const want = [CARD.red, CARD.green, CARD.blue, CARD.yellow];
+      check(`${label}: page 1 picture corners`, want.every((c, i) => close(kit[i].rgb, c, 40)), JSON.stringify(kit.slice(0, 4).map(k => k.rgb)));
+      check(`${label}: page 1 box where it was drawn`, close(kit[4].rgb, RGB.red) && !close(kit[5].rgb, RGB.red, 40), JSON.stringify([kit[4].rgb, kit[5].rgb]));
+      check(`${label}: page 2 turned right: corners moved with it`, [CARD.red, CARD.green, CARD.blue, CARD.yellow].every((c, i) => close(kit[6 + i].rgb, c, 40)), JSON.stringify(kit.slice(6, 10).map(k => k.rgb)));
+      check(`${label}: page 3 picture corners`, want.every((c, i) => close(kit[10 + i].rgb, c, 40)), JSON.stringify(kit.slice(10, 14).map(k => k.rgb)));
+    }
+    if (dpi) {
+      const boxes = await pictureBoxes(pdfjs, new Uint8Array(fs.readFileSync(file)));
+      const wantW = [2480, 3508, 2480]; // 210 mm, 297 mm (the turned page), 210 mm at 300 dpi
+      check('300 dpi: one image per page, sized for 300 dpi', boxes.every((b, i) => b.images.length === 1 && Math.abs(b.images[0].px[0] - wantW[i]) <= 2), JSON.stringify(boxes.map(b => b.images.map(im => im.px))));
+    }
+  }
+  check('no page errors (picture flow)', pg.errors.length === 0, pg.errors.join(' | '));
+  await pg.close();
+}
+
+// The page must stay usable while pictures are converted: frame gaps during a
+// batch of noisy 12 MP JPEG pictures (macOS only: made with sips)
+async function pictureFreezeTest(browser, base) {
+  if (process.platform !== 'darwin') { console.log('skip  picture freeze measurement (needs macOS sips)'); return; }
+  const dir = fs.mkdtempSync(path.join(OUT, 'freeze-'));
+  const W = 4032, H = 3024;
+  const raw = Buffer.alloc((W * 3 + 1) * H);
+  let seed = 12345;
+  for (let y = 0; y < H; y++) {
+    raw[y * (W * 3 + 1)] = 0;
+    for (let x = 0; x < W * 3; x++) { seed = (seed * 1103515245 + 12345) & 0x7fffffff; raw[y * (W * 3 + 1) + 1 + x] = Math.min(255, Math.max(0, ((x / 3 + y) / 8) % 256 + ((seed >> 16) & 31))); }
+  }
+  const crc = b => { let r = ~0; for (const v of b) { r ^= v; for (let k = 0; k < 8; k++) r = r & 1 ? 0xedb88320 ^ (r >>> 1) : r >>> 1; } return ~r >>> 0; };
+  const chunk = (t, d) => { const l = Buffer.alloc(4); l.writeUInt32BE(d.length); const c = Buffer.alloc(4); c.writeUInt32BE(crc(Buffer.concat([Buffer.from(t), d]))); return Buffer.concat([l, Buffer.from(t), d, c]); };
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(W, 0); ihdr.writeUInt32BE(H, 4); ihdr[8] = 8; ihdr[9] = 2;
+  fs.writeFileSync(path.join(dir, 'n.png'), Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', require('zlib').deflateSync(raw, { level: 1 })), chunk('IEND', Buffer.alloc(0))]));
+  const sips = (fmt, out) => execFileSync('sips', ['-s', 'format', fmt, path.join(dir, 'n.png'), '--out', path.join(dir, out)], { stdio: 'ignore' });
+  sips('jpeg', 'noisy.jpg');
+  for (const [label, file, n] of [['JPEG', 'noisy.jpg', 4]]) {
+    const pg = await newPage(browser, base);
+    const bytes = fs.readFileSync(path.join(dir, file));
+    // frames are counted only while the loading card is up: handing the big
+    // files to the page (setInputFiles) blocks it for half a second by itself
+    await pg.evaluate(() => {
+      window.__frames = [];
+      let last = null;
+      (function f(t) {
+        if (document.querySelector('.card.loading')) { if (last !== null) window.__frames.push(t - last); last = t; } else last = null;
+        requestAnimationFrame(f);
+      })(0);
+    });
+    const t0 = Date.now();
+    await pg.setInputFiles('#file-input', Array.from({ length: n }, (_, i) => ({ name: `n${i}.${file.split('.')[1]}`, mimeType: 'image/jpeg', buffer: bytes })));
+    await waitPages(pg, n);
+    const ms = Date.now() - t0;
+    const st = await pg.evaluate(() => {
+      const f = window.__frames.slice(2).sort((a, b) => a - b);
+      return { frames: f.length, p50: f[Math.floor(f.length * 0.5)], p95: f[Math.floor(f.length * 0.95)], max: f[f.length - 1], over100: f.filter(x => x > 100).length };
+    });
+    console.log(`  ${n} × 12 MP ${label} (${Math.round(bytes.length / 1e6 * 10) / 10} MB each): ${ms} ms in all, ${Math.round(ms / n)} ms each; frame gaps p50 ${st.p50.toFixed(1)} p95 ${st.p95.toFixed(1)} max ${st.max.toFixed(1)} ms, ${st.over100} gaps > 100 ms of ${st.frames}`);
+    fs.writeFileSync(path.join(OUT, `freeze-stats-${label.toLowerCase()}.json`), JSON.stringify({ ms, n, bytes: bytes.length, ...st, cpus: os.cpus().length }, null, 2));
+    // a loose bound so a busy machine does not flake; the real numbers are logged above
+    check(`${label} conversion: more than a few frames were seen while it ran`, st.frames > 10, st.frames);
+    check(`${label} conversion: no frame gap over 250 ms while the loading card is up`, st.max < 250, st.max);
+    await pg.close();
+  }
+  fs.rmSync(dir, { recursive: true, force: true });
 }
 
 main().catch(e => { console.error(e); process.exit(2); });

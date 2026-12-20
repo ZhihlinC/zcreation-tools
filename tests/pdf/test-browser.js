@@ -1515,7 +1515,7 @@ async function pictureGroupTest(browser, base) {
   await pg2.close();
 }
 
-// What each kind of file does (the table in the handoff's B), and the file picker's accept list
+// What each kind of file does (PDF, picture, HEIC, anything else), and the file picker's accept list
 const TINY = {
   webp: 'UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==',
   gif: 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',

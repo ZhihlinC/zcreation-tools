@@ -121,7 +121,10 @@ const M = [
   { file: 'assemble.js', what: 'file kind: upper case extensions not recognised', find: 'ext[1].toLowerCase()', replace: 'ext[1]' },
   { file: 'assemble.js', what: 'file kind: AVIF taken as a picture', find: "jpg: 'image', jpeg: 'image',", replace: "jpg: 'image', avif: 'image', jpeg: 'image'," },
   { file: 'app.js', suite: 'browser', what: 'picture: not drawn onto white (transparent PNG goes black)', find: "    g.fillStyle = '#fff';\n    g.fillRect(0, 0, canvas.width, canvas.height);\n    g.drawImage(bitmap, 0, 0);", replace: '    g.drawImage(bitmap, 0, 0);' },
-  { file: 'app.js', suite: 'browser', what: 'picture: EXIF orientation ignored', find: "{ resizeWidth: want.w, resizeHeight: want.h, resizeQuality: 'high' }", replace: "{ imageOrientation: 'none', resizeWidth: want.w, resizeHeight: want.h, resizeQuality: 'high' }" },
+  // The browser does the EXIF turn (createImageBitmap's imageOrientation 'none' is the same as its default
+  // in Chromium, so it cannot be used to switch the turn off); these two get it wrong instead.
+  { file: 'app.js', suite: 'browser', what: 'picture: orientation applied wrongly (flipped vertically)', find: "{ resizeWidth: want.w, resizeHeight: want.h, resizeQuality: 'high' }", replace: "{ imageOrientation: 'flipY', resizeWidth: want.w, resizeHeight: want.h, resizeQuality: 'high' }" },
+  { file: 'app.js', suite: 'browser', what: 'picture: size taken before the EXIF turn (width and height swapped)', find: '({ w, h } = await uprightSize(file));', replace: '({ w: h, h: w } = await uprightSize(file));' },
   { file: 'app.js', suite: 'browser', what: 'picture: kept at full size, not scaled while decoding', find: "{ resizeWidth: want.w, resizeHeight: want.h, resizeQuality: 'high' }", replace: '{}' },
   { file: 'app.js', suite: 'browser', what: 'HEIC decoder loaded before any HEIC file is added', find: 'const A = window.PdfAssemble;\n', replace: 'const A = window.PdfAssemble;\nsetTimeout(() => decodeHeic(new Uint8Array(1)).catch(() => {}), 0);\n' },
   { file: 'app.js', suite: 'browser', what: 'HEIC decoder failing to load puts up the 工具載入失敗 banner', find: '      heicWorker = null; // the next HEIC file tries again\n', replace: "      heicWorker = null; document.getElementById('load-failed').hidden = false;\n" },

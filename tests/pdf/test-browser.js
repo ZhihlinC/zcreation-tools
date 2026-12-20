@@ -138,6 +138,7 @@ async function main() {
     await pictureOrientationTest(browser, base);
     await pictureGroupTest(browser, base);
     await pictureKindsTest(browser, base);
+    await pictureHeicFailureTest(browser, base);
     await pictureFlowTest(browser, base, pdfjs);
     await pictureFreezeTest(browser, base);
   } finally {
@@ -1412,17 +1413,32 @@ async function pictureLayoutTest(browser, base, pdfjs) {
   await pg.close();
 }
 
-// EXIF orientation 1–8 as JPEG: every picture is shown upright
+// EXIF orientation 1–8, as JPEG and as HEIC (ImageIO writes the HEIC rotation
+// boxes); a HEIC with nothing to turn; the HEIC decoder is fetched only when needed
 async function pictureOrientationTest(browser, base) {
   const pg = await newPage(browser, base);
+  const heicRequests = [];
+  pg.on('request', r => { if (/heic|libheif/i.test(r.url())) heicRequests.push(r.url().split('/').pop()); });
   const jpgs = [1, 2, 3, 4, 5, 6, 7, 8].map(o => `exif-${o}.jpg`);
-  await pg.setInputFiles('#file-input', jpgs.map(IMG));
-  await waitPages(pg, 8);
-  for (let o = 1; o <= 8; o++) {
-    const box = o <= 4 ? BOX_LANDSCAPE : BOX_PORTRAIT;
-    const colors = await samplePage(pg, o - 1, cornersOf(box));
-    check(`JPEG orientation ${o} is upright`, UPRIGHT[o].every((c, i) => close(colors[i], CARD[c], 30)), `${JSON.stringify(colors)} want ${UPRIGHT[o].join()}`);
-  }
+  await pg.setInputFiles('#file-input', [fx('a4-portrait.pdf'), ...jpgs.map(IMG)]);
+  await waitPages(pg, 3 + 8);
+  check('a PDF and JPG pictures: the HEIC decoder is not requested', heicRequests.length === 0, heicRequests.join());
+  const check8 = async (label, first) => {
+    for (let o = 1; o <= 8; o++) {
+      const box = o <= 4 ? BOX_LANDSCAPE : BOX_PORTRAIT;
+      const colors = await samplePage(pg, first + o - 1, cornersOf(box));
+      check(`${label} orientation ${o} is upright`, UPRIGHT[o].every((c, i) => close(colors[i], CARD[c], 30)), `${JSON.stringify(colors)} want ${UPRIGHT[o].join()}`);
+    }
+  };
+  await check8('JPEG', 3);
+  await pg.setInputFiles('#file-input', [1, 2, 3, 4, 5, 6, 7, 8].map(o => IMG(`heic-${o}.heic`)).concat(IMG('heic-plain.heic')));
+  await waitPages(pg, 3 + 8 + 9);
+  check('HEIC pictures fetch the decoder', ['heic-worker.js', 'libheif.js', 'libheif.wasm'].every(f => heicRequests.includes(f)), heicRequests.join());
+  const heicSource = await pg.evaluate(() => [...window.__pdfTool.S.sources.values()].map(s => s.fileNames && s.fileNames.join()));
+  check('HEIC pictures are a group, ordered by name', heicSource[2] === 'heic-1.heic,heic-2.heic,heic-3.heic,heic-4.heic,heic-5.heic,heic-6.heic,heic-7.heic,heic-8.heic,heic-plain.heic', heicSource[2]);
+  await check8('HEIC', 3 + 8);
+  const plain = await samplePage(pg, 3 + 8 + 8, cornersOf(BOX_LANDSCAPE));
+  check('HEIC without a rotation box is left as it is', UPRIGHT[1].every((c, i) => close(plain[i], CARD[c], 30)), JSON.stringify(plain));
   check('no page errors (orientation)', pg.errors.length === 0, pg.errors.join(' | '));
   await pg.close();
 }
@@ -1544,6 +1560,33 @@ async function pictureKindsTest(browser, base) {
   await pg2.close();
 }
 
+// The HEIC decoder cannot load, or the file is damaged: that file is reported, the rest still works
+async function pictureHeicFailureTest(browser, base) {
+  for (const [label, route] of [['the decoder script is missing', '**/vendor/heic/libheif.js'], ['the decoder wasm is missing', '**/vendor/heic/libheif.wasm'], ['the HEIC worker is missing', '**/heic-worker.js']]) {
+    const pg = await newPage(browser, base);
+    await pg.route(route, r => r.fulfill({ status: 404, body: '' }));
+    await pg.setInputFiles('#file-input', [IMG('heic-plain.heic'), IMG('heic-1.heic'), IMG('small-300x200.png')]);
+    await pg.waitForSelector('#errors:not([hidden])', { timeout: 30000 });
+    await pg.waitForFunction(() => !document.querySelector('.card.loading'), null, { timeout: 30000 });
+    const t = await errorsText(pg);
+    const msg = n => `${n}：無法讀取這張圖片（可以把檔案交給提供這個工具的人看看）`;
+    check(`${label}: each HEIC file is reported`, t.includes(msg('heic-plain.heic')) && t.includes(msg('heic-1.heic')), t);
+    check(`${label}: the PNG in the same batch is added`, await pg.evaluate(() => window.__pdfTool.S.pages.length) === 1 && await pg.evaluate(() => [...window.__pdfTool.S.sources.values()][0].fileNames.join()) === 'small-300x200.png');
+    check(`${label}: no 工具載入失敗 banner`, !(await pg.isVisible('#load-failed')));
+    check(`${label}: the tool still works`, (await download(pg, 'after-heic-failure.pdf')).suggested === 'small-300x200-整理.pdf');
+    await pg.close();
+  }
+  const pg = await newPage(browser, base);
+  await pg.setInputFiles('#file-input', [IMG('broken.heic'), IMG('heic-plain.heic'), IMG('small-300x200.png')]);
+  await waitPages(pg, 2);
+  await pg.waitForSelector('#errors:not([hidden])');
+  const t = await errorsText(pg);
+  check('a damaged HEIC: its own message', t.includes('broken.heic：無法讀取這張圖片（可以把檔案交給提供這個工具的人看看）') && !t.includes('heic-plain.heic'), t);
+  check('a damaged HEIC: the others of the batch are added', await pg.evaluate(() => [...window.__pdfTool.S.sources.values()][0].fileNames.join()) === 'heic-plain.heic,small-300x200.png');
+  check('no page errors (damaged HEIC)', pg.errors.length === 0, pg.errors.join(' | '));
+  await pg.close();
+}
+
 // Pictures as pages like any other: turn one, draw a box on another, download
 // the original and the 300 dpi version
 async function pictureFlowTest(browser, base, pdfjs) {
@@ -1595,7 +1638,7 @@ async function pictureFlowTest(browser, base, pdfjs) {
 }
 
 // The page must stay usable while pictures are converted: frame gaps during a
-// batch of noisy 12 MP JPEG pictures (macOS only: made with sips)
+// batch of noisy 12 MP pictures, as JPEG and as HEIC (macOS only: made with sips)
 async function pictureFreezeTest(browser, base) {
   if (process.platform !== 'darwin') { console.log('skip  picture freeze measurement (needs macOS sips)'); return; }
   const dir = fs.mkdtempSync(path.join(OUT, 'freeze-'));
@@ -1611,8 +1654,8 @@ async function pictureFreezeTest(browser, base) {
   const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(W, 0); ihdr.writeUInt32BE(H, 4); ihdr[8] = 8; ihdr[9] = 2;
   fs.writeFileSync(path.join(dir, 'n.png'), Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', ihdr), chunk('IDAT', require('zlib').deflateSync(raw, { level: 1 })), chunk('IEND', Buffer.alloc(0))]));
   const sips = (fmt, out) => execFileSync('sips', ['-s', 'format', fmt, path.join(dir, 'n.png'), '--out', path.join(dir, out)], { stdio: 'ignore' });
-  sips('jpeg', 'noisy.jpg');
-  for (const [label, file, n] of [['JPEG', 'noisy.jpg', 4]]) {
+  sips('jpeg', 'noisy.jpg'); sips('heic', 'noisy.heic');
+  for (const [label, file, n] of [['JPEG', 'noisy.jpg', 4], ['HEIC', 'noisy.heic', 4]]) {
     const pg = await newPage(browser, base);
     const bytes = fs.readFileSync(path.join(dir, file));
     // frames are counted only while the loading card is up: handing the big
@@ -1626,7 +1669,7 @@ async function pictureFreezeTest(browser, base) {
       })(0);
     });
     const t0 = Date.now();
-    await pg.setInputFiles('#file-input', Array.from({ length: n }, (_, i) => ({ name: `n${i}.${file.split('.')[1]}`, mimeType: 'image/jpeg', buffer: bytes })));
+    await pg.setInputFiles('#file-input', Array.from({ length: n }, (_, i) => ({ name: `n${i}.${file.split('.')[1]}`, mimeType: file.endsWith('jpg') ? 'image/jpeg' : 'image/heic', buffer: bytes })));
     await waitPages(pg, n);
     const ms = Date.now() - t0;
     const st = await pg.evaluate(() => {

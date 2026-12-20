@@ -468,9 +468,10 @@
     return doc.save();
   }
   // What an added file is: by extension; with none, by the type the browser gave.
-  const KIND_BY_EXT = new Map(Object.entries({ jpg: 'image', jpeg: 'image', png: 'image', webp: 'image', gif: 'image', bmp: 'image' }));
+  const KIND_BY_EXT = new Map(Object.entries({ jpg: 'image', jpeg: 'image', png: 'image', webp: 'image', gif: 'image', bmp: 'image', heic: 'heic', heif: 'heic' }));
   const KIND_BY_TYPE = new Map(Object.entries({
     'image/jpeg': 'image', 'image/png': 'image', 'image/webp': 'image', 'image/gif': 'image', 'image/bmp': 'image',
+    'image/heic': 'heic', 'image/heif': 'heic', 'image/heic-sequence': 'heic', 'image/heif-sequence': 'heic',
   }));
   function fileKind(name, type) {
     if (/\.pdf$/i.test(name) || type === 'application/pdf') return 'pdf';

@@ -156,7 +156,7 @@ async function addFiles(files) {
   for (const f of files) {
     const kind = A.fileKind(f.name, f.type);
     if (kind === 'other') { errs.push(`${f.name}：不是 PDF，也不是支援的圖片（JPG、PNG、HEIC 等）`); continue; }
-    if (kind !== 'pdf') { pictures.push({ file: f }); continue; }
+    if (kind !== 'pdf') { pictures.push({ file: f, heic: kind === 'heic' }); continue; }
     const loading = loadingCard(f.name);
     try {
       loading.stage('讀取檔案…');
@@ -217,10 +217,47 @@ function uprightSize(file) {
   });
 }
 
+// HEIC: the decoder runs in its own worker, started by the first HEIC file.
+// If it cannot load, the file that needed it is reported like any unreadable
+// picture; the rest of the page is untouched.
+let heicWorker = null;
+let heicSeq = 0;
+const heicWaiting = new Map();
+function decodeHeic(bytes) {
+  if (!heicWorker) {
+    const w = heicWorker = new Worker(new URL('./heic-worker.js', import.meta.url));
+    w.onmessage = e => {
+      const p = heicWaiting.get(e.data.id);
+      if (!p) return;
+      heicWaiting.delete(e.data.id);
+      if (e.data.error) p.reject(new Error(e.data.error)); else p.resolve(e.data);
+    };
+    w.onerror = e => {
+      console.error(e);
+      heicWorker = null; // the next HEIC file tries again
+      w.terminate();
+      for (const p of heicWaiting.values()) p.reject(new Error('the HEIC decoder did not load'));
+      heicWaiting.clear();
+    };
+  }
+  return new Promise((resolve, reject) => {
+    const id = ++heicSeq;
+    heicWaiting.set(id, { resolve, reject });
+    heicWorker.postMessage({ id, bytes }, [bytes.buffer]);
+  });
+}
+
 // One picture → { jpeg, w, h }: w × h is its upright pixel size, jpeg what goes on its page.
-async function pictureJpeg(file) {
-  const { w, h } = await uprightSize(file);
-  const source = file;
+async function pictureJpeg(file, heic) {
+  let source, w, h;
+  if (heic) {
+    const px = await decodeHeic(new Uint8Array(await file.arrayBuffer()));
+    ({ width: w, height: h } = px);
+    source = new ImageData(new Uint8ClampedArray(px.data), w, h); // already upright: libheif applied the file's rotation
+  } else {
+    ({ w, h } = await uprightSize(file));
+    source = file;
+  }
   // scaled while decoding, so a huge picture is never held at full size
   const { px: want } = A.imagePlace(w, h);
   const bitmap = await createImageBitmap(source, { resizeWidth: want.w, resizeHeight: want.h, resizeQuality: 'high' });
@@ -241,17 +278,17 @@ async function pictureJpeg(file) {
   }
 }
 
-// pictures: [{ file }] of one drop or selection → one source after the PDFs.
+// pictures: [{ file, heic }] of one drop or selection → one source after the PDFs.
 // Returns true when it closed an open 頁面調整 slider step.
 async function addPictures(pictures, errs, added) {
   pictures.sort((a, b) => A.compareNames(a.file.name, b.file.name));
   const loading = loadingCard(`圖片（${pictures.length} 張）`);
   try {
     const done = [];
-    for (const [i, { file }] of pictures.entries()) {
+    for (const [i, { file, heic }] of pictures.entries()) {
       loading.stage(`轉換圖片 ${i + 1}/${pictures.length}`, i, pictures.length);
       try {
-        done.push({ name: file.name, ...await pictureJpeg(file) });
+        done.push({ name: file.name, ...await pictureJpeg(file, heic) });
       } catch (e) {
         console.error(file.name, e);
         errs.push(BAD_PICTURE(file.name));

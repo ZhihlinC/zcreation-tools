@@ -441,7 +441,8 @@ async function testPictures() {
   for (const [name, type, want] of [
     ['a.pdf', 'application/pdf', 'pdf'], ['A.PDF', '', 'pdf'], ['noext', 'application/pdf', 'pdf'],
     ['a.jpg', 'image/jpeg', 'image'], ['a.JPEG', '', 'image'], ['a.png', '', 'image'], ['a.webp', '', 'image'], ['a.gif', '', 'image'], ['a.bmp', '', 'image'],
-    ['noext', 'image/png', 'image'],
+    ['a.heic', '', 'heic'], ['a.HEIF', '', 'heic'], ['a.heic', 'image/heic', 'heic'],
+    ['noext', 'image/png', 'image'], ['noext', 'image/heif-sequence', 'heic'], ['noext', 'image/heic', 'heic'],
     ['a.avif', 'image/avif', 'other'], ['a.svg', 'image/svg+xml', 'other'], ['a.tiff', 'image/tiff', 'other'], ['a.txt', 'text/plain', 'other'],
     ['a.constructor', '', 'other'], ['noext', '', 'other'],
     ['a.png', 'image/heic', 'image'], // a name with an extension is judged by it

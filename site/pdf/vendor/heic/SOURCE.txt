@@ -1,0 +1,20 @@
+HEIC / HEIF decoder (libheif compiled to WebAssembly)
+
+Files, copied unmodified from the npm package libheif-js@1.23.7 (libheif-wasm/ folder):
+  libheif.js    sha256 ec22b8b60ac056c354d476168e5e27e8f7db92250a0b6f607a96e52ff11db926
+  libheif.wasm  sha256 9bf5bc3831018db9c8a44772afe4bdd4580d958564284178de141985606e3ede
+  LICENSE-libheif.txt  (libheif-wasm/LICENSE: GNU LGPL v3 and GNU GPL v3 texts)
+  LICENSE-libde265.txt (COPYING of libde265 v1.0.15)
+
+Built from:
+  libheif   1.23.7   https://github.com/strukturag/libheif/tree/v1.23.7
+  libde265  1.0.15   https://github.com/strukturag/libde265/tree/v1.0.15
+  build     https://github.com/catdad-experiments/libheif-emscripten/tree/v1.23.7
+            (libheif's own build-emscripten.sh, unmodified; HEVC decoding through
+            libde265 only, no AV1 / JPEG 2000)
+  package   https://www.npmjs.com/package/libheif-js/v/1.23.7
+            (source https://github.com/catdad-experiments/libheif-js, commit 58e826020e6d52021d9351427a4c037cbc554212)
+
+libheif and libde265 are licensed under the GNU Lesser General Public License v3.
+The two files above are loaded by ../../heic-worker.js as separate files, so a
+modified build of either can be dropped in place of them.

@@ -1,7 +1,7 @@
 // Generates the sample PDFs in fixtures/ and the sample pictures in
 // fixtures/images/. Run once; the output is committed.
 //   npm install && node make-fixtures.js          # both
-//   node make-fixtures.js images                  # pictures only (macOS: needs sips)
+//   node make-fixtures.js images                  # pictures only (macOS: needs sips, swift)
 // Every PDF page carries a text marker (e.g. "A2") so tests can check page order.
 'use strict';
 const fs = require('fs');
@@ -172,7 +172,7 @@ async function encrypted(name, opts) {
 // ---- pictures ----
 // Every picture is the same four-colour test card: stored top-left red, top-right
 // green, bottom-left blue, bottom-right yellow, so a turned or mirrored copy
-// shows which way it went. JPEG comes from macOS (sips); the
+// shows which way it went. JPEG and HEIC come from macOS (sips, ImageIO); the
 // EXIF block is written by hand, so orientation and a made-up GPS position are
 // exactly what the tests say they are.
 const IMG = path.join(OUT, 'images');
@@ -249,8 +249,22 @@ function jpegWithExif(jpeg, exif) {
   return Buffer.concat([jpeg.subarray(0, 2), app1, exif, ...keep, jpeg.subarray(i)]);
 }
 
+// ImageIO writes the orientation as the file's own rotation / mirroring boxes (irot, imir),
+// which is how an iPhone's HEIC carries it.
+const HEIC_SWIFT = `import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+let a = CommandLine.arguments
+let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: a[1]) as CFURL, nil)!
+let img = CGImageSourceCreateImageAtIndex(src, 0, nil)!
+let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: a[2]) as CFURL, UTType.heic.identifier as CFString, 1, nil)!
+let props: [CFString: Any] = [kCGImagePropertyOrientation: Int(a[3])!, kCGImageDestinationLossyCompressionQuality: 0.9]
+CGImageDestinationAddImage(dest, img, props as CFDictionary)
+if !CGImageDestinationFinalize(dest) { exit(1) }
+`;
+
 function imageFixtures() {
-  if (process.platform !== 'darwin') { console.log('skipped pictures: they are made with macOS sips'); return; }
+  if (process.platform !== 'darwin') { console.log('skipped pictures: they are made with macOS sips / ImageIO'); return; }
   fs.mkdirSync(IMG, { recursive: true });
   const tmp = fs.mkdtempSync(path.join(require('os').tmpdir(), 'pdf-img-'));
   const write = (name, buf) => { fs.writeFileSync(path.join(IMG, name), buf); console.log('wrote images/' + name); };
@@ -266,6 +280,17 @@ function imageFixtures() {
   write('photo-4032x3024-exif6.jpg', jpegWithExif(big, exifBlock({ orientation: 6 }))); // shown as 3024 wide, 4032 tall
   write('tall-4000x6000.png', cardPng(4000, 6000));
   write('small-300x200.png', cardPng(300, 200));
+  // HEIC: plain (no rotation box) and one per EXIF orientation
+  fs.writeFileSync(path.join(tmp, 'c.png'), card);
+  sips('-s', 'format', 'heic', path.join(tmp, 'c.png'), '--out', path.join(tmp, 'plain.heic'));
+  write('heic-plain.heic', fs.readFileSync(path.join(tmp, 'plain.heic')));
+  fs.writeFileSync(path.join(tmp, 'heic.swift'), HEIC_SWIFT);
+  for (let o = 1; o <= 8; o++) {
+    execFileSync('swift', [path.join(tmp, 'heic.swift'), path.join(tmp, 'c.png'), path.join(tmp, `o${o}.heic`), String(o)], { stdio: 'ignore' });
+    write(`heic-${o}.heic`, fs.readFileSync(path.join(tmp, `o${o}.heic`)));
+  }
+  // a HEIC that stops in the middle of its header
+  write('broken.heic', fs.readFileSync(path.join(tmp, 'plain.heic')).subarray(0, 300));
   fs.rmSync(tmp, { recursive: true, force: true });
 }
 

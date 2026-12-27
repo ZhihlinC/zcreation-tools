@@ -139,6 +139,7 @@ async function main() {
     await pictureGroupTest(browser, base);
     await pictureKindsTest(browser, base);
     await pictureHeicFailureTest(browser, base);
+    await pictureHeicWorkerTest(browser, base);
     await pictureFlowTest(browser, base, pdfjs);
     await pictureFreezeTest(browser, base);
   } finally {
@@ -1468,6 +1469,7 @@ async function pictureGroupTest(browser, base) {
   const picId = await pg.evaluate(() => window.__pdfTool.S.order[1]);
   const grp = pg.locator(`#groups .group[data-src="${picId}"]`);
   const tile = i => grp.locator('.tile').nth(i);
+  check('step 1 tick label: 第 N 張 for a picture, 第 N 頁 for a PDF page', await tile(1).locator('.tick span').textContent() === '第 2 張' && await pg.locator('#groups .group').nth(0).locator('.tick span').nth(1).textContent() === '第 2 頁', await tile(1).locator('.tick span').textContent());
   check('step 1 group name', await grp.locator('.gname').textContent() === '圖片（4 張）');
   check('step 1 group tooltip names the first picture', await grp.locator('.gname').getAttribute('title') === '圖片（4 張），第一張 ABCDEFGHIJKLMNOPQRST.png', await grp.locator('.gname').getAttribute('title'));
   check('a PDF group tooltip is just its name', await pg.locator('#groups .group').nth(0).locator('.gname').getAttribute('title') === 'a4-portrait.pdf');
@@ -1585,6 +1587,42 @@ async function pictureHeicFailureTest(browser, base) {
   check('a damaged HEIC: the others of the batch are added', await pg.evaluate(() => [...window.__pdfTool.S.sources.values()][0].fileNames.join()) === 'heic-plain.heic,small-300x200.png');
   check('no page errors (damaged HEIC)', pg.errors.length === 0, pg.errors.join(' | '));
   await pg.close();
+}
+
+// The HEIC decoder's worker is closed after a batch (its memory comes back),
+// started again by the next one, and never closed under a batch still using it
+async function pictureHeicWorkerTest(browser, base) {
+  const heicWorkers = pg => pg.workers().filter(w => w.url().endsWith('/heic-worker.js')).length;
+  const until = async (ok, ms) => { for (const end = Date.now() + ms; Date.now() < end; await new Promise(r => setTimeout(r, 50))) if (await ok()) return true; return false; };
+  const pages = (pg, n) => until(() => pg.evaluate(n => window.__pdfTool.S.pages.length === n, n), 15000);
+  const pg = await newPage(browser, base);
+  let started = 0;
+  pg.on('worker', w => { if (w.url().endsWith('/heic-worker.js')) started++; });
+  await pg.setInputFiles('#file-input', [IMG('heic-1.heic'), IMG('heic-6.heic')]);
+  check('HEIC batch 1 is converted', await pages(pg, 2));
+  check('control: a HEIC worker was started', started === 1, started);
+  check('HEIC worker is closed after the batch', await until(() => heicWorkers(pg) === 0, 3000), heicWorkers(pg));
+  await pg.setInputFiles('#file-input', IMG('heic-6.heic'));
+  check('HEIC batch 2 is converted after the worker was closed', await pages(pg, 3));
+  if (await pg.evaluate(() => window.__pdfTool.S.pages.length) === 3) {
+    const c = await samplePage(pg, 2, cornersOf(BOX_PORTRAIT));
+    check('HEIC batch 2 is upright', UPRIGHT[6].every((n, i) => close(c[i], CARD[n], 30)), JSON.stringify(c));
+  }
+  check('no page errors (HEIC worker)', pg.errors.length === 0, pg.errors.join(' | '));
+  await pg.close();
+
+  // Two batches at once. The worker's answers are held back so that the first
+  // batch always ends while the second one is still waiting for its decode.
+  const pg2 = await newPage(browser, base);
+  const script = fs.readFileSync(path.join(__dirname, '../../site/pdf/heic-worker.js'), 'utf8');
+  await pg2.route('**/heic-worker.js', r => r.fulfill({ contentType: 'text/javascript', body: `const post = self.postMessage.bind(self), hold = [1000, 2500]; self.postMessage = (m, t) => setTimeout(() => post(m, t), hold.shift() || 0);\n${script}` }));
+  await pg2.setInputFiles('#file-input', IMG('heic-1.heic'));
+  await pg2.setInputFiles('#file-input', IMG('heic-6.heic'));
+  check('control: both HEIC batches are being converted at once', await pg2.locator('.card.loading').count() === 2);
+  check('two HEIC batches at once: both are converted', await pages(pg2, 2), await pg2.evaluate(() => window.__pdfTool.S.pages.length));
+  check('two HEIC batches at once: nothing reported as unreadable', !(await pg2.isVisible('#errors')), await errorsText(pg2));
+  check('two HEIC batches at once: the worker is closed after the last', await until(() => heicWorkers(pg2) === 0, 3000), heicWorkers(pg2));
+  await pg2.close();
 }
 
 // Pictures as pages like any other: turn one, draw a box on another, download

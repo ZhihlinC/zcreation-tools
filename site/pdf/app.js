@@ -217,7 +217,9 @@ function uprightSize(file) {
   });
 }
 
-// HEIC: the decoder runs in its own worker, started by the first HEIC file.
+// HEIC: the decoder runs in its own worker, started by the first HEIC file and
+// closed once a batch is converted: its wasm memory only ever grows, and
+// ending the worker is the one way to give it back.
 // If it cannot load, the file that needed it is reported like any unreadable
 // picture; the rest of the page is untouched.
 let heicWorker = null;
@@ -245,6 +247,12 @@ function decodeHeic(bytes) {
     heicWaiting.set(id, { resolve, reject });
     heicWorker.postMessage({ id, bytes }, [bytes.buffer]);
   });
+}
+// Not while another batch still waits for a decode; the next HEIC file starts a new one.
+function closeHeicWorker() {
+  if (!heicWorker || heicWaiting.size) return;
+  heicWorker.terminate();
+  heicWorker = null;
 }
 
 // One picture → { jpeg, w, h }: w × h is its upright pixel size, jpeg what goes on its page.
@@ -294,6 +302,7 @@ async function addPictures(pictures, errs, added) {
         errs.push(BAD_PICTURE(file.name));
       }
     }
+    closeHeicWorker();
     if (!done.length) return false;
     loading.stage('檢查檔案…');
     const name = `圖片（${done.length} 張）`;
@@ -661,7 +670,7 @@ function renderPicker() {
         t.dataset.key = pkey(id, i);
         t.innerHTML = '<div class="thumb"><div class="sheet"><canvas></canvas><svg></svg></div></div>' +
           '<label class="tick"><input type="checkbox"><span></span></label>';
-        t.querySelector('.tick span').textContent = `第 ${i + 1} 頁`;
+        t.querySelector('.tick span').textContent = `第 ${i + 1} ${src.fileNames ? '張' : '頁'}`;
         const c = makeSheet(t, geo);
         watch(t, c, () => ({ src: id, index: i, w: geo.w, h: geo.h, rotate: geo.rotate }));
         return { el: t, c };

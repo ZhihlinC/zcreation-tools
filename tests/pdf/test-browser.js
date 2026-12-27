@@ -1659,6 +1659,20 @@ async function pictureKindsTest(browser, base) {
   const t2 = await errorsText(pg2);
   check('only unreadable pictures: both reported, no group, no loading card left', t2.includes('a.jpg：無法讀取這張圖片') && t2.includes('b.png：無法讀取這張圖片') && await pg2.evaluate(() => window.__pdfTool.S.order.length) === 0, t2);
   await pg2.close();
+  // .jfif is a JPEG, with the browser's type for it or without one
+  const pg3 = await newPage(browser, base);
+  await pg3.evaluate(b64 => {
+    const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+    const dt = new DataTransfer();
+    dt.items.add(new File([bytes], 'one.jfif', { type: 'image/jpeg' }));
+    dt.items.add(new File([bytes], 'two.jfif'));
+    window.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+  }, fs.readFileSync(IMG('exif-1.jpg')).toString('base64'));
+  await pg3.waitForSelector('.card.loading, .card[data-uid], #errors:not([hidden])', { timeout: 10000 }).catch(() => {});
+  await pg3.waitForFunction(() => !document.querySelector('.card.loading'), null, { timeout: 10000 }).catch(() => {});
+  const jfif = await pg3.evaluate(() => [...window.__pdfTool.S.sources.values()].map(s => s.fileNames.join() + ' ' + window.__pdfTool.S.pages.length).join());
+  check('dropped .jfif files become pages', jfif === 'one.jfif,two.jfif 2' && !(await pg3.isVisible('#errors')), jfif + ' ' + await errorsText(pg3));
+  await pg3.close();
 }
 
 // The HEIC decoder cannot load, or the file is damaged: that file is reported, the rest still works

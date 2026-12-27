@@ -516,8 +516,8 @@
     }
     return doc.save();
   }
-  // What an added file is: by extension; with none, by the type the browser gave.
-  const KIND_BY_EXT = new Map(Object.entries({ jpg: 'image', jpeg: 'image', png: 'image', webp: 'image', gif: 'image', bmp: 'image', heic: 'heic', heif: 'heic' }));
+  // What an added file is: by extension; with none, or one not listed, by the type the browser gave.
+  const KIND_BY_EXT = new Map(Object.entries({ jpg: 'image', jpeg: 'image', jfif: 'image', png: 'image', webp: 'image', gif: 'image', bmp: 'image', heic: 'heic', heif: 'heic' }));
   const KIND_BY_TYPE = new Map(Object.entries({
     'image/jpeg': 'image', 'image/png': 'image', 'image/webp': 'image', 'image/gif': 'image', 'image/bmp': 'image',
     'image/heic': 'heic', 'image/heif': 'heic', 'image/heic-sequence': 'heic', 'image/heif-sequence': 'heic',
@@ -525,7 +525,7 @@
   function fileKind(name, type) {
     if (/\.pdf$/i.test(name) || type === 'application/pdf') return 'pdf';
     const ext = /\.([^./\\]+)$/.exec(name);
-    return (ext ? KIND_BY_EXT.get(ext[1].toLowerCase()) : KIND_BY_TYPE.get(type)) || 'other';
+    return (ext && KIND_BY_EXT.get(ext[1].toLowerCase())) || KIND_BY_TYPE.get(type) || 'other';
   }
   // File names in a batch of pictures: digits compare as numbers (2 before 10),
   // case and accents do not matter; names that tie that way keep a fixed order.

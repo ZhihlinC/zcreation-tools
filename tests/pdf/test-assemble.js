@@ -465,6 +465,9 @@ async function testPictures() {
     ['a.avif', 'image/avif', 'other'], ['a.svg', 'image/svg+xml', 'other'], ['a.tiff', 'image/tiff', 'other'], ['a.txt', 'text/plain', 'other'],
     ['a.constructor', '', 'other'], ['noext', '', 'other'],
     ['a.png', 'image/heic', 'image'], // a name with an extension is judged by it
+    ['a.jfif', 'image/jpeg', 'image'], ['a.jfif', '', 'image'], // what some browsers name a saved JPEG
+    // an extension that is not listed says nothing: the type decides
+    ['a.jpe', 'image/jpeg', 'image'], ['a.pjpeg', 'image/jpeg', 'image'], ['a.xyz', 'image/heic', 'heic'], ['a.xyz', '', 'other'],
   ]) check(`file kind: ${name} (${type || 'no type'}) is ${want}`, A.fileKind(name, type) === want, A.fileKind(name, type));
 
   // a PDF of pictures: one A4 page each, the picture where imagePlace says

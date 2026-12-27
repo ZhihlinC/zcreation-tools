@@ -1842,6 +1842,7 @@ async function pictureTurnScreensTest(browser, base) {
   let look = await shows(pg, '#pv-canvas', TALL[0], 0);
   check('before turning: the preview shows the third picture upright', look.ok, look.detail);
   const source = Buffer.from(await sourceBytes(pg));
+  await pg.evaluate(() => { window.__bytes = [...window.__pdfTool.S.sources.values()][0].bytes; });
   for (const turn of [90, 180, 270, 0]) {
     await pg.keyboard.press('r');
     look = await shows(pg, cardCanvas(2), TALL[turn], turn);
@@ -1870,6 +1871,8 @@ async function pictureTurnScreensTest(browser, base) {
   check('turning shows no 轉換中 card and reads nothing again', await pg.locator('.card.loading').count() === 0);
   const after = Buffer.from(await sourceBytes(pg));
   check('turning leaves the source PDF byte for byte the same', source.length > 1000 && after.equals(source), `${source.length} and ${after.length} bytes`);
+  // made again within the same second it would have the very same bytes (the dates in it count seconds)
+  check('turning does not make the source PDF again', await pg.evaluate(() => [...window.__pdfTool.S.sources.values()][0].bytes === window.__bytes));
   look = await shows(pg, cardCanvas(1), [10, 10, 200, 136.667], 0);
   check('the other pictures are not turned', look.ok, look.detail);
   check('no page errors (picture turn)', pg.errors.length === 0, pg.errors.join(' | '));

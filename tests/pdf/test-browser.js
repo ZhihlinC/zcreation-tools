@@ -159,6 +159,8 @@ async function newPage(browser, base, step = 2) {
   pg.errors = [];
   pg.on('pageerror', e => pg.errors.push(e.message));
   pg.on('console', m => { if (/Content Security Policy|Refused to/.test(m.text())) pg.errors.push(m.text()); });
+  pg.requested = []; // every file name fetched, from the page load on
+  pg.on('request', r => pg.requested.push(r.url().split('/').pop()));
   await pg.goto(base);
   await pg.waitForFunction(() => window.__pdfTool && window.__pdfTool.editorAvailable);
   if (step === 2) await pg.click('#step2-tab'); // most tests work on the ordering grid
@@ -1429,6 +1431,8 @@ async function pictureOrientationTest(browser, base) {
   await pg.setInputFiles('#file-input', [fx('a4-portrait.pdf'), ...jpgs.map(IMG)]);
   await waitPages(pg, 3 + 8);
   check('a PDF and JPG pictures: the HEIC decoder is not requested', heicRequests.length === 0, heicRequests.join());
+  const early = pg.requested.filter(f => /heic|libheif/i.test(f));
+  check('nor while the page loads (control: the other scripts were seen)', early.length === 0 && pg.requested.includes('app.js') && pg.requested.includes('pdf-worker.js'), early.join() || pg.requested.join());
   const check8 = async (label, first) => {
     for (let o = 1; o <= 8; o++) {
       const box = o <= 4 ? BOX_LANDSCAPE : BOX_PORTRAIT;

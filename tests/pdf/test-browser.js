@@ -141,7 +141,9 @@ async function main() {
     await pictureHeicFailureTest(browser, base);
     await pictureHeicWorkerTest(browser, base);
     await pictureFlowTest(browser, base, pdfjs);
+    await pictureTurnAdjustTest(browser, base, pdfjs);
     await pictureTurnScreensTest(browser, base);
+    await turnWhileDrawingTest(browser, base);
     await pictureTurnShapesTest(browser, base);
     await pictureTurnViewsTest(browser, base);
     await pictureTurnOutputTest(browser, base, pdfjs);
@@ -1332,7 +1334,8 @@ async function objectsText(bytes) {
   const doc = await PL.PDFDocument.load(bytes);
   return doc.context.enumerateIndirectObjects().map(([, o]) => (o.dict ? o.dict.toString() : o.toString())).join('\n');
 }
-// per page: the picture's box (mm: width, height, x, top) and the pixel size it was kept at
+// per page: the picture's box (mm: width, height, x, top), the pixel size it was
+// kept at, and right = where the picture's own left-to-right points on the page
 async function pictureBoxes(pdfjs, bytes) {
   const doc = await pdfjs.getDocument({ data: bytes.slice(), verbosity: 0 }).promise;
   const OPS = Object.fromEntries(Object.entries(pdfjs.OPS).map(([k, v]) => [v, k]));
@@ -1351,7 +1354,9 @@ async function pictureBoxes(pdfjs, bytes) {
       else if (op === 'paintImageXObject') {
         const im = await new Promise(r => page.objs.get(ol.argsArray[i][0], r));
         const [a, b, c, d, e, f] = ctm, w = Math.abs(a) + Math.abs(c), h = Math.abs(b) + Math.abs(d); // multiples of 90°
-        found.push({ mm: [mmOf(w), mmOf(h), mmOf(e + Math.min(0, a) + Math.min(0, c)), mmOf(page.view[3] - (f + Math.min(0, b) + Math.min(0, d)) - h)], px: [im.width, im.height] });
+        const zero = v => Math.abs(v) < 1e-3;
+        const right = zero(b) && zero(c) ? (a > 0 && d > 0 ? 'right' : a < 0 && d < 0 ? 'left' : 'mirrored') : zero(a) && zero(d) ? (b < 0 && c > 0 ? 'down' : b > 0 && c < 0 ? 'up' : 'mirrored') : 'skewed';
+        found.push({ mm: [mmOf(w), mmOf(h), mmOf(e + Math.min(0, a) + Math.min(0, c)), mmOf(page.view[3] - (f + Math.min(0, b) + Math.min(0, d)) - h)], px: [im.width, im.height], right });
       }
     }
     const vp = page.getViewport({ scale: 1 }); // as shown: /Rotate applied
@@ -1359,6 +1364,16 @@ async function pictureBoxes(pdfjs, bytes) {
   }
   return out;
 }
+// colours of page n of a downloaded file as pdf.js draws it here (so on any
+// system), at points given in mm from the page's top left
+async function fileColors(pdfjs, file, n, ptsMm) {
+  const doc = await pdfjs.getDocument({ data: new Uint8Array(fs.readFileSync(file)), verbosity: 0 }).promise;
+  const page = await doc.getPage(n), viewport = page.getViewport({ scale: 2 }), k = 2 * 72 / 25.4;
+  const { canvas, context } = doc.canvasFactory.create(Math.round(viewport.width), Math.round(viewport.height));
+  await page.render({ canvas, viewport }).promise;
+  return ptsMm.map(([x, y]) => Array.from(context.getImageData(Math.round(x * k), Math.round(y * k), 1, 1).data.slice(0, 3)));
+}
+const areColors = (rgbs, names) => names.every((n, i) => close(rgbs[i], CARD[n] || RGB[n], 40));
 const waitPages = (pg, n) => pg.waitForFunction(n => window.__pdfTool.S.pages.length === n, n, { timeout: 60000 });
 const errorsText = pg => pg.textContent('#errors');
 const idx = (names, n) => names.indexOf(n);
@@ -1479,6 +1494,8 @@ async function pictureGroupTest(browser, base) {
   const grp = pg.locator(`#groups .group[data-src="${picId}"]`);
   const tile = i => grp.locator('.tile').nth(i);
   check('step 1 tick label: 第 N 張 for a picture, 第 N 頁 for a PDF page', await tile(1).locator('.tick span').textContent() === '第 2 張' && await pg.locator('#groups .group').nth(0).locator('.tick span').nth(1).textContent() === '第 2 頁', await tile(1).locator('.tick span').textContent());
+  const gcount = [await grp.locator('.gcount').textContent(), await pg.locator('#groups .group').nth(0).locator('.gcount').textContent()];
+  check('step 1 group count: 張 for pictures, 頁 for a PDF', gcount[0] === '已選 4 / 4 張' && gcount[1] === '已選 3 / 3 頁', gcount.join());
   check('step 1 group name', await grp.locator('.gname').textContent() === '圖片（4 張）');
   check('step 1 group tooltip names the first picture', await grp.locator('.gname').getAttribute('title') === '圖片（4 張），第一張 ABCDEFGHIJKLMNOPQRST.png', await grp.locator('.gname').getAttribute('title'));
   check('a PDF group tooltip is just its name', await pg.locator('#groups .group').nth(0).locator('.gname').getAttribute('title') === 'a4-portrait.pdf');
@@ -1632,6 +1649,28 @@ async function pictureHeicWorkerTest(browser, base) {
   check('two HEIC batches at once: nothing reported as unreadable', !(await pg2.isVisible('#errors')), await errorsText(pg2));
   check('two HEIC batches at once: the worker is closed after the last', await until(() => heicWorkers(pg2) === 0, 3000), heicWorkers(pg2));
   await pg2.close();
+
+  // A batch without HEIC ends while another one is between its two HEIC files
+  // (the first is decoded and held there, the second not yet sent).
+  const pg3 = await newPage(browser, base);
+  await pg3.evaluate(() => {
+    const real = window.createImageBitmap;
+    window.createImageBitmap = async (src, ...rest) => {
+      if (src instanceof ImageData && !window.__go) await new Promise(r => { window.__go = r; }); // ImageData: what a HEIC decodes to
+      return real(src, ...rest);
+    };
+  });
+  await pg3.setInputFiles('#file-input', [IMG('heic-1.heic'), IMG('heic-6.heic')]);
+  check('control: the HEIC batch is held after its first file', await until(() => pg3.evaluate(() => !!window.__go), 15000));
+  await pg3.setInputFiles('#file-input', IMG('small-300x200.png'));
+  check('control: the batch without HEIC ends meanwhile', await pages(pg3, 1));
+  check('a batch without HEIC leaves the HEIC worker alone', heicWorkers(pg3) === 1, heicWorkers(pg3));
+  await pg3.evaluate(() => window.__go());
+  check('the held HEIC batch is converted', await pages(pg3, 3));
+  const fetched = pg3.requested.filter(f => f === 'heic-worker.js').length;
+  check('the HEIC decoder was requested once', fetched === 1, fetched);
+  check('the HEIC worker is closed after its batch', await until(() => heicWorkers(pg3) === 0, 3000), heicWorkers(pg3));
+  await pg3.close();
 }
 
 // Pictures through both downloads: one turned with a box on it, a box in the
@@ -1668,13 +1707,21 @@ async function pictureFlowTest(browser, base, pdfjs) {
     const frac = (page, x, y) => ({ page, x: x / 210, y: y / 297 });
     // the turned picture's place; the box, drawn at 40,30–70,55 mm, is now at 131.7,53.7–168.2,97.5
     const turned = [12.667, 10, 197.333, 287];
+    const boxes = await pictureBoxes(pdfjs, new Uint8Array(fs.readFileSync(file)));
+    if (dpi) {
+      const c = await fileColors(pdfjs, file, 2, [...cornersOf(turned), [11, 100], [199, 100], [150, 75], [125, 75], [180, 75], [150, 45], [150, 110]]);
+      check('300 dpi: page 2 turned right (pdf.js): blue, red / yellow, green, white beside it', areColors(c, [...TURNED[90], 'white', 'white']), JSON.stringify(c.slice(0, 6)));
+      check('300 dpi: page 2 box on the red quarter (pdf.js)', areColors(c.slice(6), ['black', 'red', 'red', 'red', 'red']), JSON.stringify(c.slice(6)));
+    } else {
+      check('original: page 2 picture turned right, read from its matrix', boxes[1].images[0]?.right === 'down', JSON.stringify(boxes[1]));
+    }
     const kit = pdfkitColors(file, [
       frac(1, 14, 14), frac(1, 196, 14), frac(1, 14, 148), frac(1, 196, 148),   // photo: red, green / blue, yellow
       { page: 1, x: 200 / 595.28, y: 550 / 841.89 }, { page: 1, x: 400 / 595.28, y: 550 / 841.89 }, // box (display pt), beside it
       ...cornersOf(turned).map(([x, y]) => frac(2, x, y)),                       // turned: blue, red / yellow, green
       frac(3, 17, 14), frac(3, 193, 14), frac(3, 17, 283), frac(3, 193, 283),   // tall: red, green / blue, yellow
       frac(2, 150, 75), frac(2, 125, 75), frac(2, 180, 75), frac(2, 150, 45), frac(2, 150, 110), // the box, then left, right, above and below it
-      frac(2, 105, 5), frac(2, 6, 148), frac(2, 204, 148), frac(2, 105, 292),   // outside the turned picture
+      frac(2, 11, 100), frac(2, 199, 100),                                       // beside the turned picture; inside the unturned one
     ]);
     if (kit) {
       const want = [CARD.red, CARD.green, CARD.blue, CARD.yellow];
@@ -1682,10 +1729,9 @@ async function pictureFlowTest(browser, base, pdfjs) {
       check(`${label}: page 1 box where it was drawn`, close(kit[4].rgb, RGB.red) && !close(kit[5].rgb, RGB.red, 40), JSON.stringify([kit[4].rgb, kit[5].rgb]));
       check(`${label}: page 2 turned right on its paper: blue, red / yellow, green`, TURNED[90].every((c, i) => close(kit[6 + i].rgb, CARD[c], 40)), JSON.stringify(kit.slice(6, 10).map(k => k.rgb)));
       check(`${label}: page 2 box still on the red quarter`, close(kit[14].rgb, RGB.black) && kit.slice(15, 19).every(k => close(k.rgb, CARD.red, 40)), JSON.stringify(kit.slice(14, 19).map(k => k.rgb)));
-      check(`${label}: page 2 white around the turned picture`, kit.slice(19, 23).every(k => close(k.rgb, RGB.white, 12)), JSON.stringify(kit.slice(19, 23).map(k => k.rgb)));
+      check(`${label}: page 2 white beside the turned picture`, kit.slice(19, 21).every(k => close(k.rgb, RGB.white, 12)), JSON.stringify(kit.slice(19, 21).map(k => k.rgb)));
       check(`${label}: page 3 picture corners`, want.every((c, i) => close(kit[10 + i].rgb, c, 40)), JSON.stringify(kit.slice(10, 14).map(k => k.rgb)));
     }
-    const boxes = await pictureBoxes(pdfjs, new Uint8Array(fs.readFileSync(file)));
     if (dpi) {
       check('300 dpi: one image per page, sized for 300 dpi', boxes.every(b => b.images.length === 1 && Math.abs(b.images[0].px[0] - 2480) <= 2), JSON.stringify(boxes.map(b => b.images.map(im => im.px)))); // 210 mm at 300 dpi
     } else {
@@ -1738,7 +1784,54 @@ const putShape = (pg, i, box, id = 't1') => pg.evaluate(({ i, b, id }) => { wind
 const shapeMm = async (pg, i) => { const s = (await pageState(pg, i)).shapes[0]; return s && [s.x1, s.y1, s.x2, s.y2].map(mmOf); };
 const sameMm = (a, b, tol = 0.05) => !!a && a.every((v, i) => Math.abs(v - b[i]) <= tol);
 const mmText = a => a && a.map(v => v.toFixed(3)).join(' ');
+// From here on every page about to be drawn waits until letGo() (for good with
+// `open`), so what happens during a drawing happens in a fixed order.
+const holdDraws = pg => pg.evaluate(() => {
+  window.__held = [];
+  window.__open = false;
+  for (const { doc } of window.__pdfTool.S.sources.values()) {
+    const get = doc.getPage.bind(doc);
+    doc.getPage = async n => { if (!window.__open) await new Promise(r => window.__held.push(r)); return get(n); };
+  }
+});
+const letGo = (pg, open = false) => pg.evaluate(open => { window.__open = open; for (const go of window.__held.splice(0)) go(); }, open);
+const drawsHeld = (pg, n) => pg.waitForFunction(n => window.__held.length >= n, n, { timeout: 5000 }).then(() => true, () => false);
+const slide = (pg, id, v) => pg.evaluate(([id, v]) => { const e = document.getElementById(id); e.value = v; for (const t of ['input', 'change']) e.dispatchEvent(new Event(t, { bubbles: true })); }, [id, v]);
 const THREE = ['photo-4032x3024.jpg', 'small-300x200.png', 'tall-4000x6000.png'];
+
+// 向右轉 with 白邊 or 縮放, in the preview and downloaded (mm; worked out by hand).
+// The photo turned once is 10–200 across and 10–263.333 down, blue at its top
+// left and yellow below. 白邊 5% covers 10.5 mm at the sides, 14.85 mm at top and
+// bottom. 縮放 +10% makes the picture 0.5–209.5 across, −3.85–274.817 down.
+async function pictureTurnAdjustTest(browser, base, pdfjs) {
+  for (const [name, field, value, dpi, pts, want] of [
+    ['白邊 5%', 'margin', 5, 0, [[60, 12], [60, 20]], ['white', 'blue']],
+    ['縮放 +10%', 'zoom', 10, 300, [[3, 100], [3, 200]], ['blue', 'yellow']],
+  ]) {
+    const pg = await newPage(browser, base);
+    await pg.setInputFiles('#file-input', IMG('photo-4032x3024.jpg'));
+    await waitPages(pg, 1);
+    await cardAt(pg, 0).click();
+    await slide(pg, `adj-${field}`, value);
+    await pg.keyboard.press('r');
+    const kept = await pg.evaluate(f => window.__pdfTool.S.pages[0][f], field);
+    check(`${name} and a turn: the value is kept`, kept === value, kept);
+    let c;
+    for (const end = Date.now() + 5000; Date.now() < end; await pg.waitForTimeout(50)) {
+      c = await pg.evaluate(pts => {
+        const cv = document.getElementById('pv-canvas'), g = cv.getContext('2d');
+        return pts.map(([x, y]) => Array.from(g.getImageData(Math.round(x / 210 * cv.width), Math.round(y / 297 * cv.height), 1, 1).data.slice(0, 3)));
+      }, pts);
+      if (areColors(c, want)) break;
+    }
+    check(`${name} and a turn: the preview`, areColors(c, want), JSON.stringify(c));
+    const { file } = await download(pg, `picture-turn-${field}.pdf`, dpi);
+    c = await fileColors(pdfjs, file, 1, pts);
+    check(`${name} and a turn: the ${dpi ? '300 dpi' : 'original'} download`, areColors(c, want), JSON.stringify(c));
+    check(`no page errors (picture turn, ${field})`, pg.errors.length === 0, pg.errors.join(' | '));
+    await pg.close();
+  }
+}
 
 // Four turns of the third picture, on the tool's own screens
 async function pictureTurnScreensTest(browser, base) {
@@ -1748,6 +1841,7 @@ async function pictureTurnScreensTest(browser, base) {
   await cardAt(pg, 2).click();
   let look = await shows(pg, '#pv-canvas', TALL[0], 0);
   check('before turning: the preview shows the third picture upright', look.ok, look.detail);
+  const source = Buffer.from(await sourceBytes(pg));
   for (const turn of [90, 180, 270, 0]) {
     await pg.keyboard.press('r');
     look = await shows(pg, cardCanvas(2), TALL[turn], turn);
@@ -1765,15 +1859,77 @@ async function pictureTurnScreensTest(browser, base) {
     }
   }
   // pressed again while the turn before is still being drawn: the last one wins on every screen
-  await pg.evaluate(async () => { for (let k = 0; k < 3; k++) { document.getElementById('rotate-btn').click(); await new Promise(r => setTimeout(r, 4)); } });
+  await holdDraws(pg);
+  for (let k = 0; k < 3; k++) await pg.keyboard.press('r');
+  check('control: the first of three turns is still being drawn', await drawsHeld(pg, 1));
+  await letGo(pg, true);
   look = await shows(pg, cardCanvas(2), TALL[270], 270);
   check('three quick turns: the thumbnail ends up at 270', look.ok, look.detail);
   look = await shows(pg, '#pv-canvas', TALL[270], 270);
   check('three quick turns: the preview ends up at 270', look.ok, look.detail);
   check('turning shows no 轉換中 card and reads nothing again', await pg.locator('.card.loading').count() === 0);
+  const after = Buffer.from(await sourceBytes(pg));
+  check('turning leaves the source PDF byte for byte the same', source.length > 1000 && after.equals(source), `${source.length} and ${after.length} bytes`);
   look = await shows(pg, cardCanvas(1), [10, 10, 200, 136.667], 0);
   check('the other pictures are not turned', look.ok, look.detail);
   check('no page errors (picture turn)', pg.errors.length === 0, pg.errors.join(' | '));
+  await pg.close();
+}
+
+// 向右轉 again while the turn before is still being drawn, for a picture page
+// and a PDF page: what comes out of the first drawing faces the wrong way, so it
+// is not shown; the second one is.
+async function turnWhileDrawingTest(browser, base) {
+  const doc = await PL.PDFDocument.create(), sheet = doc.addPage([595.28, 841.89]);
+  Object.values(CARD).forEach(([r, g, b], i) => sheet.drawRectangle({ x: i % 2 * 297.64, y: i < 2 ? 420.945 : 0, width: 297.64, height: 420.945, color: PL.rgb(r / 255, g / 255, b / 255) })); // the four quarters: red, green / blue, yellow
+  const quarters = { name: 'quarters.pdf', mimeType: 'application/pdf', buffer: Buffer.from(await doc.save()) };
+  for (const [kind, file, boxes] of [['picture', IMG('tall-4000x6000.png'), TALL], ['PDF page', quarters, { 0: [0, 0, 210, 297], 180: [0, 0, 210, 297] }]]) {
+    const pg = await newPage(browser, base);
+    await pg.setInputFiles('#file-input', file);
+    await waitPages(pg, 1);
+    await pg.click('#pv-toggle'); // no preview: only the thumbnail asks for the page
+    await cardAt(pg, 0).click();
+    // the colours in the thumbnail's four corners, or 'nothing drawn'
+    const look = async turn => (await screenColors(pg, cardCanvas(0), boxes[turn])).slice(0, 4).join();
+    const settles = async turn => { for (const end = Date.now() + 5000; Date.now() < end; await pg.waitForTimeout(50)) if (await look(turn) === TURNED[turn].join()) return true; return false; };
+    check(`${kind}: control: the thumbnail before turning`, await settles(0), await look(0));
+    await holdDraws(pg);
+    await pg.keyboard.press('r');
+    check(`${kind}: control: the first turn is being drawn`, await drawsHeld(pg, 1));
+    await pg.keyboard.press('r');
+    await letGo(pg);
+    check(`${kind}: turned again while being drawn: drawn again`, await drawsHeld(pg, 1));
+    check(`${kind}: until then no thumbnail facing the wrong way`, await look(180) === 'nothing drawn', await look(180));
+    await letGo(pg);
+    check(`${kind}: the thumbnail ends up at 180`, await settles(180), await look(180));
+    if (kind === 'picture') {
+      // 縮放 moved on while the thumbnail is being drawn: it stays visible
+      await slide(pg, 'adj-zoom', 5);
+      const first = await drawsHeld(pg, 1);
+      await slide(pg, 'adj-zoom', 6);
+      await letGo(pg);
+      check('縮放 moved on while being drawn: the thumbnail stays visible', first && await drawsHeld(pg, 1) && await look(180) === TURNED[180].join(), await look(180));
+    }
+    check(`no page errors (turn while drawing, ${kind})`, pg.errors.length === 0, pg.errors.join(' | '));
+    await pg.close();
+  }
+
+  // three pages turned, two being drawn, the third still waiting: undone, it needs no new drawing
+  const pg = await newPage(browser, base);
+  await pg.setInputFiles('#file-input', fx('a4-portrait.pdf'));
+  await waitPages(pg, 3);
+  await waitThumbs(pg);
+  await pg.click('#pv-toggle');
+  await cardAt(pg, 0).click();
+  await pg.keyboard.press('Control+a');
+  await holdDraws(pg);
+  await pg.keyboard.press('r');
+  check('control: two of three turned pages are being drawn', await drawsHeld(pg, 2));
+  await pg.keyboard.press('Control+z');
+  await letGo(pg);
+  const back = await pg.waitForFunction(sel => document.querySelector(sel).style.visibility !== 'hidden', cardCanvas(2), { timeout: 5000 }).then(() => true, () => false);
+  check('turned and undone before it was drawn: the thumbnail comes back', back);
+  await letGo(pg, true);
   await pg.close();
 }
 
@@ -1961,6 +2117,7 @@ async function pictureTurnOutputTest(browser, base, pdfjs) {
   for (const [i, turn] of [[0, 180], [1, 270]]) {
     const [x1, y1, x2, y2] = TALL[turn], b = boxes[i];
     check(`original, ${turn}: A4 portrait, one picture in its place`, sameMm(b.size, [210, 297], 0.1) && b.images.length === 1 && sameMm(b.images[0].mm, [x2 - x1, y2 - y1, x1, y1]), JSON.stringify(b));
+    check(`original, ${turn}: the direction, read from its matrix`, b.images[0]?.right === { 180: 'left', 270: 'up' }[turn], b.images[0]?.right);
     const kit = pdfkitColors(file, cornersOf(TALL[turn]).map(([x, y]) => ({ page: i + 1, x: x / 210, y: y / 297 })));
     if (kit) check(`original, ${turn}: ${TURNED[turn].join()}`, TURNED[turn].every((c, k) => close(kit[k].rgb, CARD[c], 40)), JSON.stringify(kit.map(k => k.rgb)));
   }

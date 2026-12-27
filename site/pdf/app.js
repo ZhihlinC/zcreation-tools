@@ -219,12 +219,13 @@ function uprightSize(file) {
 }
 
 // HEIC: the decoder runs in its own worker, started by the first HEIC file and
-// closed once a batch is converted: its wasm memory only ever grows, and
-// ending the worker is the one way to give it back.
+// closed once no batch has a HEIC file left to convert: its wasm memory only
+// ever grows, and ending the worker is the one way to give it back.
 // If it cannot load, the file that needed it is reported like any unreadable
 // picture; the rest of the page is untouched.
 let heicWorker = null;
 let heicSeq = 0;
+let heicLeft = 0; // HEIC files not converted yet, over all batches being added
 const heicWaiting = new Map();
 function decodeHeic(bytes) {
   if (!heicWorker) {
@@ -249,9 +250,9 @@ function decodeHeic(bytes) {
     heicWorker.postMessage({ id, bytes }, [bytes.buffer]);
   });
 }
-// Not while another batch still waits for a decode; the next HEIC file starts a new one.
+// The next HEIC file starts a new one.
 function closeHeicWorker() {
-  if (!heicWorker || heicWaiting.size) return;
+  if (!heicWorker) return;
   heicWorker.terminate();
   heicWorker = null;
 }
@@ -292,6 +293,7 @@ async function pictureJpeg(file, heic) {
 async function addPictures(pictures, errs, added) {
   pictures.sort((a, b) => A.compareNames(a.file.name, b.file.name));
   const loading = loadingCard(`圖片（${pictures.length} 張）`);
+  heicLeft += pictures.filter(p => p.heic).length;
   try {
     const done = [];
     for (const [i, { file, heic }] of pictures.entries()) {
@@ -302,8 +304,8 @@ async function addPictures(pictures, errs, added) {
         console.error(file.name, e);
         errs.push(BAD_PICTURE(file.name));
       }
+      if (heic && --heicLeft === 0) closeHeicWorker();
     }
-    closeHeicWorker();
     if (!done.length) return false;
     loading.stage('檢查檔案…');
     const name = `圖片（${done.length} 張）`;
@@ -534,7 +536,9 @@ function pump() {
     if (!p || !el.isConnected) continue;
     const c = job.c;
     const key = thumbKey(p);
-    if (c.drawnKey === key || inFlight.has(el)) continue;
+    if (inFlight.has(el)) continue;
+    // turned back (undo) before its redraw began: the canvas is right again
+    if (c.drawnKey === key) { c.canvas.style.visibility = ''; continue; }
     rendering++;
     inFlight.add(el);
     drawThumb(c, { ...p }, key)
@@ -549,6 +553,7 @@ function pump() {
       });
   }
 }
+const facing = p => p.rot || p.turn || 0; // degrees; a page has one or the other
 const thumbKey = p => `${p.src}:${p.index}:${p.rot || 0}:${p.turn || 0}:${p.zoom || 0}:${p.margin || 0}`;
 
 // Draw page entry p as the output will show it — rotation, a picture's turn
@@ -595,7 +600,10 @@ async function drawThumb(c, p, key) {
   }
   c.drawnKey = key;
   drawnCanvas.set(key, c.canvas);
-  c.canvas.style.visibility = '';
+  // turned meanwhile: stay hidden until pump() has drawn it again. An adjustment
+  // does not hide it: the thumbnail follows the slider.
+  const now = jobs.get(c.el).info();
+  c.canvas.style.visibility = now && facing(now) === facing(p) ? '' : 'hidden';
 }
 
 // ---------- step 1: pick pages per file ----------
@@ -707,7 +715,7 @@ function renderPicker() {
     g.el.classList.toggle('folded', folded);
     g.el.querySelector('.fold').setAttribute('aria-expanded', !folded);
     g.el.querySelector('.fold').setAttribute('aria-label', folded ? '展開' : '收合');
-    g.el.querySelector('.gcount').textContent = `已選 ${picked} / ${n} 頁`;
+    g.el.querySelector('.gcount').textContent = `已選 ${picked} / ${n} ${src.fileNames ? '張' : '頁'}`;
   });
 }
 

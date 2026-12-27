@@ -133,6 +133,7 @@ async function main() {
     await rasterGateTest(browser, base);
     await rasterGateUnevenTest(browser, base);
     await uploadProgressTest(browser, base);
+    await firstAddTest(browser, base);
     await bigScrollTest(browser, base);
     await pictureLayoutTest(browser, base, pdfjs);
     await pictureOrientationTest(browser, base);
@@ -782,6 +783,17 @@ async function undoRaceTest(browser, base) {
   check('a drag across a file load stays on the dragged page', (await margins()) === '6,0,0,0', await margins());
   await pg.keyboard.press('Control+z');
   check('and undo takes back only the drag, not the added file', (await margins()) === '3,0,0,0', await margins());
+
+  // a file that starts and ends loading (and adds nothing) between two moves of a drag
+  await slide(5, false);
+  await pg.evaluate(() => { document.getElementById('adj-margin').value = 7; }); // the thumb has moved, its event is still to come
+  await pg.setInputFiles('#file-input', { name: 'mid-drag.pdf', mimeType: 'application/pdf', buffer: Buffer.from('x') });
+  await pg.waitForSelector('#errors:not([hidden])');
+  const slider = await pg.evaluate(() => { const el = document.getElementById('adj-margin'); return `${el.value} ${el.disabled ? 'off' : 'on'}`; });
+  check('a file that fails to load leaves the slider being dragged where it is', slider === '7 on', slider);
+  await slide(7, true);
+  await pg.keyboard.press('Control+z');
+  check('and the drag is still one undo step', (await margins()) === '3,0,0,0', await margins());
   check('no page errors (undo races)', pg.errors.length === 0, pg.errors.join(' | '));
   await pg.close();
 }
@@ -1127,6 +1139,67 @@ async function cjkTest(browser, base) {
   });
   check('annotations are not drawn in the preview (output drops them)', stampDark === 0, `${stampDark} dark px in the stamp area`);
   await pg.close();
+}
+
+// The first files on an empty page: their loading card is on screen from the
+// moment it appears until it goes, whichever step is open, and when nothing
+// could be added the start screen comes back.
+async function firstAddTest(browser, base) {
+  const until = async (ok, ms = 10000) => { for (const end = Date.now() + ms; Date.now() < end; await new Promise(r => setTimeout(r, 25))) if (await ok()) return true; return false; };
+  const png = fs.readFileSync(IMG('small-300x200.png'));
+  const file = (name, mimeType, buffer) => ({ name, mimeType, buffer });
+  for (const [label, files, stages, pages] of [
+    ['pictures', [file('1.png', 'image/png', png), file('2.png', 'image/png', png)], ['轉換圖片 1/2', '轉換圖片 2/2'], 2],
+    ['PDF', [file('b4.pdf', 'application/pdf', fs.readFileSync(fx('b4.pdf')))], ['讀取檔案…'], 1],
+  ]) {
+    const pg = await newPage(browser, base, 1);
+    await pg.evaluate(() => {
+      const shown = el => !!el && el.checkVisibility({ visibilityProperty: true, opacityProperty: true }) && el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0;
+      window.__look = () => {
+        const card = document.querySelector('.card.loading');
+        return { card: shown(card), bar: shown(card?.querySelector('progress')), stage: card && card.querySelector('.stage').textContent, start: shown(document.getElementById('empty')) };
+      };
+      // every change of the page while a card is up, not only the moments held below
+      window.__seen = [];
+      new MutationObserver(() => { if (document.querySelector('.card.loading')) window.__seen.push(window.__look()); }).observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true });
+      // hold every picture before it is scaled, and every PDF before it is read
+      const hold = (on, key) => { const real = on[key]; on[key] = async function (...a) { await new Promise(r => { window.__go = r; }); return real.apply(this, a); }; };
+      hold(window, 'createImageBitmap');
+      const read = Blob.prototype.arrayBuffer;
+      Blob.prototype.arrayBuffer = async function () { if (this.type === 'application/pdf') await new Promise(r => { window.__go = r; }); return read.call(this); };
+    });
+    check(`first ${label}: control, the start screen is up before`, (await pg.evaluate(() => window.__look())).start);
+    await pg.setInputFiles('#file-input', files);
+    for (const [i, stage] of stages.entries()) {
+      await until(() => pg.evaluate(() => !!window.__go));
+      const look = await pg.evaluate(() => window.__look());
+      check(`first ${label}: the loading card is on screen (${stage})`, look.card && look.bar && look.stage === stage && !look.start, JSON.stringify(look));
+      if (i === 0) {
+        await pg.click('#step2-tab');
+        const two = await pg.evaluate(() => window.__look());
+        check(`first ${label}: the loading card comes along to step 2`, two.card && two.stage === stage && !two.start, JSON.stringify(two));
+        const on = await pg.evaluate(() => ['delete-btn', 'dup-btn', 'rotate-btn', 'adjust-btn', 'edit-btn', 'undo-btn', 'download-btn', 'adj-zoom', 'adj-margin', 'adj-reset'].filter(id => !document.getElementById(id).disabled).join());
+        check(`first ${label}: nothing that needs a page can be pressed yet`, on === '', on);
+        await pg.click('#step1-tab');
+        const one = await pg.evaluate(() => window.__look());
+        check(`first ${label}: and back to step 1`, one.card && one.stage === stage && !one.start, JSON.stringify(one));
+      }
+      await pg.evaluate(() => { const go = window.__go; window.__go = null; go(); });
+    }
+    check(`first ${label}: added`, await until(() => pg.evaluate(n => window.__pdfTool.S.pages.length === n && !document.querySelector('.card.loading'), pages)));
+    const seen = await pg.evaluate(() => window.__seen);
+    const hidden = seen.filter(l => !l.card || l.start);
+    check(`first ${label}: the card was on screen all the way`, seen.length > 0 && !hidden.length, `${hidden.length} of ${seen.length}, first: ${JSON.stringify(hidden[0])}`);
+    check(`no page errors (first ${label})`, pg.errors.length === 0, pg.errors.join(' | '));
+    await pg.close();
+  }
+  for (const [label, name, mimeType, message] of [['PDF', 'bad.pdf', 'application/pdf', 'bad.pdf：不是 PDF 檔'], ['picture', 'bad.jpg', 'image/jpeg', 'bad.jpg：無法讀取這張圖片']]) {
+    const pg = await newPage(browser, base, 1);
+    await pg.setInputFiles('#file-input', file(name, mimeType, Buffer.from('x')));
+    check(`first ${label} fails: reported`, await until(() => pg.isVisible('#errors')) && (await pg.textContent('#errors')).includes(message), await pg.textContent('#errors'));
+    check(`first ${label} fails: the start screen comes back`, await pg.isVisible('#empty') && !(await pg.isVisible('#picker')) && await pg.locator('.card.loading').count() === 0);
+    await pg.close();
+  }
 }
 
 // Big uploads: the pdf-lib parse runs in the worker (never on the page's

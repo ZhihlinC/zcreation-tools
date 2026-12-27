@@ -179,6 +179,7 @@ async function addFiles(files) {
       errs.push(BAD_FILE(f.name));
     } finally {
       loading.remove();
+      renderChrome(); // nothing added: back to the start screen
     }
   }
   // the batch's pictures are one group, after the PDFs
@@ -319,6 +320,7 @@ async function addPictures(pictures, errs, added) {
     return false;
   } finally {
     loading.remove();
+    renderChrome(); // nothing added: back to the start screen
   }
 }
 // A placeholder card per file while it loads: stage text + progress bar
@@ -331,7 +333,7 @@ function loadingCard(name) {
   el.innerHTML = '<div class="thumb"><div class="sheet"><span class="stage">讀取中…</span><progress></progress></div></div><div class="num">&nbsp;</div><div class="src"></div>';
   el.querySelector('.src').textContent = middleTruncate(name, 20);
   (S.step === 1 ? $('groups') : $('grid')).appendChild(el);
-  $('empty').hidden = true;
+  renderChrome(); // the first file: from the start screen to the column the card is in
   const bar = el.querySelector('progress');
   el.stage = (text, value, max) => {
     el.querySelector('.stage').textContent = text;
@@ -883,6 +885,8 @@ function setStep(n) {
   S.step = n;
   S.sel.clear();
   pvShown = null;
+  // the first files are still loading: their cards are all there is to see, so they come along
+  if (!S.order.length) $(n === 1 ? 'groups' : 'grid').append(...document.querySelectorAll('.card.loading'));
   render();
 }
 $('step1-tab').onclick = () => setStep(1);

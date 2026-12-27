@@ -4,6 +4,7 @@
 // so a mutation can never silently be a no-op.
 //   node mutation-check.js            # Node-suite mutations (fast)
 //   node mutation-check.js --browser  # plus browser-suite mutations (~1 min each)
+//   … --only <regex>                  # just the mutations whose description matches
 'use strict';
 const fs = require('fs');
 const os = require('os');
@@ -47,7 +48,7 @@ const M = [
   { file: 'assemble.js', what: 'Default colour spaces pruned', find: "&& !(cat === 'ColorSpace' && DEFAULT_SPACES.includes(nm))", replace: '' },
   { file: 'assemble.js', what: 'hidden layers not restored', find: '    restoreLayers(PDFLib, doc);\n', replace: '' },
   { file: 'assemble.js', what: 'content stream dict not allow-listed', find: 'for (const s of streams) keepOnly(s.dict, STREAM_KEYS);', replace: '' },
-  { file: 'assemble.js', what: '縮放 about the origin, not the centre', find: '${n(cx * (1 - k))} ${n(cy * (1 - k))} cm', replace: '0 0 cm' },
+  { file: 'assemble.js', what: '縮放 about the origin, not the centre', find: '[k, 0, 0, k, cx * (1 - k), cy * (1 - k)]', replace: '[k, 0, 0, k, 0, 0]' },
   { file: 'assemble.js', what: '白邊 left out of the output', find: '        if (p.margin) whiteMargin(PDFLib, page, g, p.margin);\n', replace: '' },
   { file: 'assemble.js', what: '白邊 bands sized from the wrong side', find: 'const bx = w * pct / 100, by = h * pct / 100;', replace: 'const bx = h * pct / 100, by = w * pct / 100;' },
   { file: 'assemble.js', what: 'paper: content not centred', find: 'np.drawPage(emb, { x: (U.w - g.box.w * s) / 2, y: (U.h - g.box.h * s) / 2,', replace: 'np.drawPage(emb, { x: 0, y: 0,' },
@@ -82,7 +83,7 @@ const M = [
   { file: 'app.js', suite: 'browser', what: 'a file load replaces the selection a slider is dragging', find: 'if (alive.length && !keepSel && !adjBefore)', replace: 'if (alive.length)' },
   { file: 'app.js', suite: 'browser', what: 'a file load does not close the open slider undo step', find: '  if (sliding) commitAdjust();\n', replace: '' },
   { file: 'editor.js', suite: 'browser', what: 'editor undo does not redraw an un-rotated page', find: '  if (shownAs(page()) !== E.shown) showPage(); else refresh();', replace: '  refresh();' },
-  { file: 'app.js', suite: 'browser', what: 'preview / image version ignore 縮放', find: 'transform: k === 1 ? undefined : [k, 0, 0, k, W * (1 - k) / 2, H * (1 - k) / 2],', replace: 'transform: undefined,' },
+  { file: 'app.js', suite: 'browser', what: 'preview / image version ignore 縮放', find: '  const W = canvas.width, H = canvas.height, k = 1 + (p.zoom || 0) / 100;', replace: '  const W = canvas.width, H = canvas.height, k = 1;' },
   { file: 'app.js', suite: 'browser', what: 'preview / image version ignore 白邊', find: '  if (p.margin) {\n    const bx = W * p.margin / 100', replace: '  if (false) {\n    const bx = W * p.margin / 100' },
   { file: 'app.js', suite: 'browser', what: 'upload check parses on the page thread', find: ', { pageCount: workerPageCount });', replace: ');' },
   { file: 'app.js', suite: 'browser', what: 'download assembled on the page thread', find: "bytes = (await inWorker({ op: 'assemble', sources, pages, paper }, sources.map(s => s.bytes.buffer))).bytes;", replace: 'bytes = await A.assemble(window.PDFLib, sources, pages, { paper });' },
@@ -106,11 +107,11 @@ const M = [
   { file: 'app.js', suite: 'browser', what: '圖片版 no running cap (fooled estimate passes)', find: '    if ((held += blob.size) > ctx.rasterMaxBytes) throw', replace: '    if (false) throw' },
   { file: 'app.js', suite: 'browser', what: 'step-1 tile draws a 縮放 page\'s shapes', find: '!e.rot && !e.zoom && !e.margin', replace: '!e.rot' },
   // ---- pictures → A4 pages
-  { file: 'assemble.js', what: 'picture: no 1 cm above it', find: 'y: m, w: pw, h: ph,', replace: 'y: 0, w: pw, h: ph,' },
+  { file: 'assemble.js', what: 'picture: no 1 cm above it', find: 'y: m, w: pw, h: ph }', replace: 'y: 0, w: pw, h: ph }' },
   { file: 'assemble.js', what: 'picture: fitted to the height first (always 277 mm tall)', find: 'if (ph > paper.h - 2 * m) {', replace: 'if (true) {' },
   { file: 'assemble.js', what: 'picture: not centred when shrunk', find: 'x: (paper.w - pw) / 2, y: m', replace: 'x: m, y: m' },
-  { file: 'assemble.js', what: 'picture: no 300 dpi limit', find: 'const k = Math.min(1, pw / 72 * IMAGE_DPI / w);', replace: 'const k = 1;' },
-  { file: 'assemble.js', what: 'picture: a small picture is enlarged to 300 dpi', find: 'const k = Math.min(1, pw', replace: 'const k = (pw' },
+  { file: 'assemble.js', what: 'picture: no 300 dpi limit', find: 'const k = Math.min(1, Math.max(asIs, turned) / 72 * IMAGE_DPI);', replace: 'const k = 1;' },
+  { file: 'assemble.js', what: 'picture: a small picture is enlarged to 300 dpi', find: 'const k = Math.min(1, Math.max(asIs, turned) / 72 * IMAGE_DPI);', replace: 'const k = Math.max(asIs, turned) / 72 * IMAGE_DPI;' },
   { file: 'assemble.js', what: 'picture: placed from the page bottom, not the top', find: 'y: paper.h - at.y - at.h, width: at.w', replace: 'y: at.y, width: at.w' },
   { file: 'assemble.js', what: 'picture: pages are landscape', find: 'doc.addPage([paper.w, paper.h]).drawImage', replace: 'doc.addPage([paper.h, paper.w]).drawImage' },
   { file: 'assemble.js', what: 'picture: size zero accepted', find: 'if (!(w > 0 && h > 0)) throw', replace: 'if (false) throw' },
@@ -145,6 +146,25 @@ const M = [
   { file: 'app.js', suite: 'browser', what: 'picture range undo label says 頁', find: "${source.fileNames ? '張' : '頁'}", replace: '頁' },
   { file: 'app.js', suite: 'browser', what: 'picture group tooltip is only its name', find: "el.querySelector('.gname').title = src.fileNames ? `${src.name}，第一張 ${src.fileNames[0]}` : src.name;", replace: "el.querySelector('.gname').title = src.name;" },
   { file: 'app.js', suite: 'browser', what: 'download named after the group, not the first picture', find: 'const first = first0.fileNames ? stripExt(first0.fileNames[pages[0].index]) :', replace: "const first = false ? '' :" },
+  // ---- 向右轉 on a picture page
+  { file: 'assemble.js', what: 'picture turn: not in the original output', find: '        if (p.turn) turnContent(out, page, g, p);\n', replace: '' },
+  { file: 'assemble.js', what: 'picture turn: page without shapes or adjustments left unturned', find: 'if (hasShapes || p.turn || p.zoom || p.margin) {', replace: 'if (hasShapes || p.zoom || p.margin) {' },
+  { file: 'assemble.js', what: 'picture turn: laid out from the unturned width and height', find: 'const b = turn % 180 ? imagePlace(size.h, size.w, paper) : imagePlace(size.w, size.h, paper);', replace: 'const b = imagePlace(size.w, size.h, paper);' },
+  { file: 'assemble.js', what: 'picture turn: counter-clockwise', find: 'sin = [0, s, 0, -s][q];', replace: 'sin = [0, -s, 0, s][q];' },
+  { file: 'assemble.js', what: 'picture turn: 縮放 applied inside the turn', find: '        if (p.turn) turnContent(out, page, g, p);\n        if (p.zoom) zoomContent(out, page, g, p.zoom);\n', replace: '        if (p.zoom) zoomContent(out, page, g, p.zoom);\n        if (p.turn) turnContent(out, page, g, p);\n' },
+  { file: 'assemble.js', what: 'picture turn: a shape turns but keeps its size', find: '    const x = [n.x1, n.x2].sort(', replace: '    const K = Math.hypot(a, b); n.x2 = n.x1 + (n.x2 - n.x1) / K; n.y2 = n.y1 + (n.y2 - n.y1) / K;\n    const x = [n.x1, n.x2].sort(' },
+  { file: 'assemble.js', what: 'picture turn: a shape may leave the page', find: 'const dx = back(x, w), dy = back(y, h);', replace: 'const dx = 0, dy = 0;' },
+  { file: 'assemble.js', what: 'picture turn: shapes placed as if there were no 縮放', find: 'const A = turnedPlace(size, from, zoom), B = turnedPlace(size, to, zoom);', replace: 'const A = turnedPlace(size, from, 0), B = turnedPlace(size, to, 0);' },
+  { file: 'assemble.js', what: 'picture: pixels kept for the unturned size only', find: 'Math.max(asIs, turned) / 72', replace: 'asIs / 72' },
+  { file: 'app.js', suite: 'browser', what: 'picture turn: not on screen', find: 'p.turn ? A.turnMatrix(p.size, 0, p.turn) : [1, 0, 0, 1, 0, 0];', replace: '[1, 0, 0, 1, 0, 0];' },
+  { file: 'app.js', suite: 'browser', what: 'picture turn: the whole page turns, like a PDF page', find: '  if (sizes) {\n', replace: '  if (false) {\n' },
+  { file: 'app.js', suite: 'browser', what: 'picture turn: shapes stay where they were', find: '    for (const s of p.shapes) Object.assign(s, A.turnShape(s, m, p.w, p.h));\n', replace: '' },
+  { file: 'app.js', suite: 'browser', what: 'picture turn: shapes moved without the page\'s 縮放', find: 'A.turnMatrix(p.size, from, p.turn, p.zoom)', replace: 'A.turnMatrix(p.size, from, p.turn)' },
+  { file: 'app.js', suite: 'browser', what: 'picture turn: size of the batch\'s first picture used', find: 'p.size = sizes[p.index];', replace: 'p.size = sizes[0];' },
+  { file: 'app.js', suite: 'browser', what: 'picture turn: thumbnail not redrawn', find: ':${p.turn || 0}:${p.zoom || 0}', replace: ':${p.zoom || 0}' },
+  { file: 'app.js', suite: 'browser', what: 'thumbnail: a change made while it is being drawn is lost', find: '        if (now && thumbKey(now) !== key) queue.add(el);', replace: '        if (false) queue.add(el);' },
+  { file: 'app.js', suite: 'browser', what: 'step 1 draws a turned picture\'s shapes on the unturned one', find: 'e && !e.turn && !e.rot', replace: 'e && !e.rot' },
+  { file: 'editor.js', suite: 'browser', what: 'editor undo does not redraw an un-turned picture', find: 'p.rot, p.turn, p.zoom', replace: 'p.rot, p.zoom' },
 ];
 
 function run(cmd, args, env) {
@@ -159,7 +179,9 @@ function run(cmd, args, env) {
 
 (async () => {
   const browser = process.argv.includes('--browser');
-  const todo = M.filter(m => (m.suite || 'node') === 'node' || browser);
+  const only = process.argv.includes('--only') ? new RegExp(process.argv[process.argv.indexOf('--only') + 1]) : /^/;
+  const todo = M.filter(m => ((m.suite || 'node') === 'node' || browser) && only.test(m.what));
+  if (!todo.length) { console.log('no mutation matches'); process.exit(1); }
   let survived = 0;
   const jobs = todo.map((m, i) => async () => {
     const src = fs.readFileSync(path.join(PDF, m.file), 'utf8');

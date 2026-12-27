@@ -329,16 +329,26 @@
     return doc.context.enumerateIndirectObjects().filter(([, o]) => o instanceof PDFLib.PDFDict && String(o.get(PDFLib.PDFName.of('Type'))) === '/Page').length;
   }
 
-  // 縮放: the page's own content scaled by (1 + pct/100) about the centre of
-  // its visible box, page size unchanged (a negative pct shrinks it). The
-  // content stays vector; what is pushed past the edge is simply cut.
-  function zoomContent(PDFLib, out, page, g, pct) {
-    const k = 1 + pct / 100;
-    const cx = g.box.x + g.box.w / 2, cy = g.box.y + g.box.h / 2;
-    const n = v => Number(v.toFixed(6));
-    const start = out.context.register(out.context.flateStream(`q ${n(k)} 0 0 ${n(k)} ${n(cx * (1 - k))} ${n(cy * (1 - k))} cm`));
+  // The page's own content under a user-space matrix, page size unchanged. The
+  // content stays vector; what is pushed past the edge is simply cut. A later
+  // call goes around an earlier one.
+  function wrapContent(out, page, m) {
+    const start = out.context.register(out.context.flateStream(`q ${m.map(v => Number(v.toFixed(6))).join(' ')} cm`));
     const end = out.context.register(out.context.flateStream('Q'));
     page.node.wrapContentStreams(start, end);
+  }
+  // 縮放: scaled by (1 + pct/100) about the centre of the page's visible box (a
+  // negative pct shrinks it).
+  function zoomContent(out, page, g, pct) {
+    const k = 1 + pct / 100;
+    const cx = g.box.x + g.box.w / 2, cy = g.box.y + g.box.h / 2;
+    wrapContent(out, page, [k, 0, 0, k, cx * (1 - k), cy * (1 - k)]);
+  }
+  // A picture turned on its paper: turnMatrix works in display space (y down),
+  // so flip it. Picture pages (imagesToPdf) start at 0,0 and have no /Rotate.
+  function turnContent(out, page, g, p) {
+    const [a, b, c, d, e, f] = turnMatrix(p.size, 0, p.turn), H = g.box.h;
+    wrapContent(out, page, [a, -b, -c, d, c * H + e, H - d * H - f]);
   }
   // 白邊: white bands over the outer edge, pct of the page's width on the
   // left and right and of its height at top and bottom (so the same on
@@ -352,10 +362,12 @@
     }
   }
 
-  // sources: [{ id, bytes }]; pages: [{ src, index, shapes, rot?, zoom?, margin? }]
+  // sources: [{ id, bytes }]; pages: [{ src, index, shapes, rot?, turn?, size?, zoom?, margin? }]
   // in output order. rot = extra clockwise rotation the user asked for
-  // (0/90/180/270); zoom / margin in percent; shapes are in the display space
-  // of the rotated, adjusted page.
+  // (0/90/180/270). A picture page has turn instead, the same angles: the
+  // picture turns on its upright paper; size = the picture's own { w, h }.
+  // zoom / margin in percent; shapes are in the display space of the rotated,
+  // adjusted page.
   // opts.sanitize exists only so the tests can prove the fail-closed check.
   async function assemble(PDFLib, sources, pages, opts = {}) {
     const sanitize = opts.sanitize || sanitizeSource;
@@ -396,7 +408,7 @@
       const page = out.addPage(copied.get(p.src + ':' + p.index + '#' + occ[i]));
       if (p.rot) page.setRotation(PDFLib.degrees((pageGeom(page).rotate + p.rot) % 360));
       const hasShapes = p.shapes && p.shapes.length;
-      if (hasShapes || p.zoom || p.margin) {
+      if (hasShapes || p.turn || p.zoom || p.margin) {
         const g = pageGeom(page);
         // the preview used pdf.js's geometry; drawing with a different one would
         // put a covering box in the wrong place without any error (NaN-safe)
@@ -404,16 +416,17 @@
           throw new Error(`page ${i + 1}: geometry mismatch (${g.w}x${g.h} rot ${g.rotate} vs ${p.w}x${p.h} rot ${p.rotate})`);
         }
         // two different source pages may share one indirect Contents array;
-        // drawing (and the zoom wrap) changes it, so give this page its own
+        // drawing (and the wraps) changes it, so give this page its own
         const C = PDFLib.PDFName.of('Contents');
         const contents = page.node.get(C);
         if (contents instanceof PDFLib.PDFRef) {
           const v = out.context.lookup(contents);
           if (v instanceof PDFLib.PDFArray) page.node.set(C, v.clone(out.context));
-          // one stream (most real files): the 縮放 wrap only works on an array
+          // one stream (most real files): a wrap only works on an array
           else if (v instanceof PDFLib.PDFStream) page.node.set(C, out.context.obj([contents]));
         }
-        if (p.zoom) zoomContent(PDFLib, out, page, g, p.zoom);
+        if (p.turn) turnContent(out, page, g, p);
+        if (p.zoom) zoomContent(out, page, g, p.zoom);
         if (p.margin) whiteMargin(PDFLib, page, g, p.margin);
         if (hasShapes) for (const s of p.shapes) drawShape(PDFLib, page, s, g);
       }
@@ -440,22 +453,58 @@
   }
   // ---- pictures → A4 pages ----
   const IMAGE_MARGIN_MM = 10; // left, right and top; the strip below the picture is for notes
-  const IMAGE_DPI = 300;      // most pixels kept per printed inch; a smaller picture keeps what it has
+  const IMAGE_DPI = 300;      // pixels kept per printed inch (imagePixels); a smaller picture keeps what it has
   // Where an upright picture of w × h pixels goes on a portrait page of
   // `paper` (points): as wide as the page less the side margins, at the top;
   // only when that runs past the bottom margin is it scaled down to fit (and
-  // centred). x and y are from the page's top left, in points. px is the size
-  // to keep the pixels at: the printed size at IMAGE_DPI, never more than it has.
+  // centred). x and y are from the page's top left, in points.
   function imagePlace(w, h, paper = paperPt('A4')) {
     if (!(w > 0 && h > 0)) throw new Error(`bad picture size ${w}x${h}`);
     const m = IMAGE_MARGIN_MM * 72 / 25.4;
     let pw = paper.w - 2 * m, ph = pw * h / w;
     if (ph > paper.h - 2 * m) { ph = paper.h - 2 * m; pw = ph * w / h; }
-    const k = Math.min(1, pw / 72 * IMAGE_DPI / w);
-    return { x: (paper.w - pw) / 2, y: m, w: pw, h: ph, px: { w: Math.max(1, Math.round(w * k)), h: Math.max(1, Math.round(h * k)) } };
+    return { x: (paper.w - pw) / 2, y: m, w: pw, h: ph };
+  }
+  // The size to keep an upright picture's pixels at: IMAGE_DPI at the printed
+  // size, as it is or turned 90° (a landscape photo prints larger turned),
+  // whichever needs more; never more than it has.
+  function imagePixels(w, h) {
+    const asIs = imagePlace(w, h).w / w, turned = imagePlace(h, w).w / h; // printed points per pixel
+    const k = Math.min(1, Math.max(asIs, turned) / 72 * IMAGE_DPI);
+    return { w: Math.max(1, Math.round(w * k)), h: Math.max(1, Math.round(h * k)) };
+  }
+  // Where the picture sits after `turn` degrees clockwise on its upright A4
+  // page: laid out by the same rule from the width and height then seen, and
+  // scaled about the page centre by 縮放 (percent).
+  function turnedPlace(size, turn, zoom) {
+    const paper = paperPt('A4'), k = 1 + zoom / 100;
+    const b = turn % 180 ? imagePlace(size.h, size.w, paper) : imagePlace(size.w, size.h, paper);
+    return { x: paper.w / 2 * (1 - k) + b.x * k, y: paper.h / 2 * (1 - k) + b.y * k, w: b.w * k, h: b.h * k };
+  }
+  // The turn, scaling and move that take the picture from its place at `from`
+  // degrees to its place at `to`: [a b c d e f] on display points (y down),
+  // x' = ax + cy + e, y' = bx + dy + f.
+  function turnMatrix(size, from, to, zoom = 0) {
+    const A = turnedPlace(size, from, zoom), B = turnedPlace(size, to, zoom);
+    const q = ((to - from + 360) % 360) / 90;
+    const s = q % 2 ? B.w / A.h : B.w / A.w;
+    const cos = [s, 0, -s, 0][q], sin = [0, s, 0, -s][q];
+    const ax = A.x + A.w / 2, ay = A.y + A.h / 2;
+    return [cos, sin, -sin, cos, B.x + B.w / 2 - cos * ax + sin * ay, B.y + B.h / 2 - sin * ax - cos * ay];
+  }
+  // A shape's corners (or ends) under turnMatrix, on a page of w × h points.
+  // One that would leave the page is moved back the shortest way, not scaled;
+  // one larger than the page starts at its edge.
+  function turnShape(s, [a, b, c, d, e, f], w, h) {
+    const n = { x1: a * s.x1 + c * s.y1 + e, y1: b * s.x1 + d * s.y1 + f, x2: a * s.x2 + c * s.y2 + e, y2: b * s.x2 + d * s.y2 + f };
+    const x = [n.x1, n.x2].sort((p, q) => p - q), y = [n.y1, n.y2].sort((p, q) => p - q);
+    if (s.type !== 'line') Object.assign(n, { x1: x[0], x2: x[1], y1: y[0], y2: y[1] });
+    const back = ([lo, hi], max) => (lo < 0 || hi - lo > max ? -lo : Math.min(0, max - hi));
+    const dx = back(x, w), dy = back(y, h);
+    return { x1: n.x1 + dx, y1: n.y1 + dy, x2: n.x2 + dx, y2: n.y2 + dy };
   }
   // items: [{ jpeg, w, h }] — the JPEG bytes (already upright, flattened onto
-  // white, sized by imagePlace) and the picture's own upright pixel size.
+  // white, sized by imagePixels) and the picture's own upright pixel size.
   // One A4 page per picture.
   async function imagesToPdf(PDFLib, items) {
     const doc = await PDFLib.PDFDocument.create();
@@ -534,7 +583,7 @@
     return { status: 'ok', doc, task };
   }
 
-  const api = { PAPERS, paperPt, paperFit, IMAGE_DPI, imagePlace, imagesToPdf, fileKind, compareNames, COLORS, RRECT_RADIUS, geom, displayToPdf, rectToPdf, pageGeom, sanitizeSource, contentNames, countPageObjects, roundedRectPath, assemble, openSource };
+  const api = { PAPERS, paperPt, paperFit, IMAGE_DPI, imagePlace, imagePixels, turnMatrix, turnShape, imagesToPdf, fileKind, compareNames, COLORS, RRECT_RADIUS, geom, displayToPdf, rectToPdf, pageGeom, sanitizeSource, contentNames, countPageObjects, roundedRectPath, assemble, openSource };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.PdfAssemble = api;
 })(typeof self !== 'undefined' ? self : this);

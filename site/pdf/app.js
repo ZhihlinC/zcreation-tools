@@ -50,7 +50,7 @@ const UNDO_LIMIT = 100;
 const $ = id => document.getElementById(id);
 const S = {
   sources: new Map(),   // id -> { id, name, bytes, doc }
-  pages: [],            // { uid, src, index, w, h, rotate, shapes: [] }
+  pages: [],            // { uid, src, index, w, h, rotate, shapes: [] }; rotateEntry adds rot, or turn and size on a picture page
   sel: new Set(),       // uids
   anchor: null,
   undo: [],             // { label, pages }
@@ -121,7 +121,7 @@ const BAD_PICTURE = name => `${name}：無法讀取這張圖片（可以把檔�
 
 // An opened PDF becomes one source with its pages, in one undo step. PDF files
 // and batches of pictures both end here; `extra` holds what only the latter
-// have (fileNames). Returns true when it closed an open 頁面調整 slider step.
+// have (fileNames, sizes). Returns true when it closed an open 頁面調整 slider step.
 async function addSource(r, bytes, name, extra, loading, added) {
   const id = 's' + (nextId++);
   const fresh = [];
@@ -195,9 +195,10 @@ async function addFiles(files) {
 
 // ---------- pictures ----------
 // Each picture is decoded upright, drawn onto white and kept as a JPEG at most
-// as big as it prints at (A.imagePlace); the batch becomes one PDF, one A4
-// page per picture, and from there on is a PDF like any other. So pages,
-// ordering, turning, shapes, paper and both downloads need no picture case.
+// as big as it can print at (A.imagePixels); the batch becomes one PDF, one A4
+// page per picture, and from there on is a PDF like any other. Only 向右轉 has
+// a picture case (rotateEntry): the picture turns on its paper, not the paper.
+// The PDF stays as it is; renderPage and assemble() turn its content.
 // That also drops what a PDF should not carry: EXIF (location), a colour
 // profile, and transparency (which would make Acrobat flatten each page).
 
@@ -267,7 +268,7 @@ async function pictureJpeg(file, heic) {
     source = file;
   }
   // scaled while decoding, so a huge picture is never held at full size
-  const { px: want } = A.imagePlace(w, h);
+  const want = A.imagePixels(w, h);
   const bitmap = await createImageBitmap(source, { resizeWidth: want.w, resizeHeight: want.h, resizeQuality: 'high' });
   try {
     const canvas = document.createElement('canvas');
@@ -309,7 +310,7 @@ async function addPictures(pictures, errs, added) {
     const bytes = await A.imagesToPdf(window.PDFLib, done);
     const r = await openPdf(bytes);
     if (r.status !== 'ok') throw new Error('the PDF made from the pictures did not open: ' + r.status);
-    return await addSource(r, bytes, name, { fileNames: done.map(d => d.name) }, loading, added);
+    return await addSource(r, bytes, name, { fileNames: done.map(d => d.name), sizes: done.map(({ w, h }) => ({ w, h })) }, loading, added);
   } catch (e) {
     console.error(e);
     errs.push(`圖片（${pictures.length} 張）：無法轉成 PDF（可以把檔案交給提供這個工具的人看看）`);
@@ -536,16 +537,22 @@ function pump() {
     if (c.drawnKey === key || inFlight.has(el)) continue;
     rendering++;
     inFlight.add(el);
-    drawThumb(c, p, key)
+    drawThumb(c, { ...p }, key)
       .then(() => { delete c.sheet.dataset.failed; })
       .catch(e => { console.error(e); c.sheet.dataset.failed = '無法顯示縮圖'; })
-      .finally(() => { inFlight.delete(el); rendering--; pump(); });
+      .finally(() => {
+        inFlight.delete(el);
+        rendering--;
+        const now = job.info();
+        if (now && thumbKey(now) !== key) queue.add(el); // turned or adjusted while it was being drawn
+        pump();
+      });
   }
 }
-const thumbKey = p => `${p.src}:${p.index}:${p.rot || 0}:${p.zoom || 0}:${p.margin || 0}`;
+const thumbKey = p => `${p.src}:${p.index}:${p.rot || 0}:${p.turn || 0}:${p.zoom || 0}:${p.margin || 0}`;
 
-// Draw page entry p as the output will show it — rotation, 縮放 (scaled
-// about the centre) and 白邊 (white bands at the edges), annotations off —
+// Draw page entry p as the output will show it — rotation, a picture's turn
+// on its paper, 縮放 (scaled about the centre) and 白邊 (white bands at the edges), annotations off —
 // at `scale` into `canvas`. Thumbnails, the editor and the image version
 // all go through here, so they cannot disagree.
 async function renderPage(page, p, scale, canvas, onTask) {
@@ -553,12 +560,13 @@ async function renderPage(page, p, scale, canvas, onTask) {
   canvas.width = Math.round(vp.width);
   canvas.height = Math.round(vp.height);
   const W = canvas.width, H = canvas.height, k = 1 + (p.zoom || 0) / 100;
+  const [a, b, c, d, e, f] = p.turn ? A.turnMatrix(p.size, 0, p.turn) : [1, 0, 0, 1, 0, 0];
   const g = canvas.getContext('2d');
   g.fillStyle = '#fff';
   g.fillRect(0, 0, W, H);
   const task = page.render({
     canvas, viewport: vp, annotationMode: pdfjsLib.AnnotationMode.DISABLE,
-    transform: k === 1 ? undefined : [k, 0, 0, k, W * (1 - k) / 2, H * (1 - k) / 2],
+    transform: k === 1 && !p.turn ? undefined : [k * a, k * b, k * c, k * d, k * e * scale + W * (1 - k) / 2, k * f * scale + H * (1 - k) / 2],
   });
   if (onTask) onTask(task);
   await task.promise;
@@ -598,7 +606,7 @@ const pkey = (src, i) => src + ':' + i;
 const isPicked = (src, i) => S.pages.some(p => p.src === src && p.index === i);
 // Step 1 shows the source page as it is, so an entry's shapes only when it is
 // not turned or adjusted (they are placed on the turned / adjusted page)
-const plainShapes = e => (e && !e.rot && !e.zoom && !e.margin ? e.shapes : []);
+const plainShapes = e => (e && !e.turn && !e.rot && !e.zoom && !e.margin ? e.shapes : []);
 function pick(src, i, on) {
   const key = pkey(src, i);
   if (!on) {
@@ -991,7 +999,18 @@ function deleteSelected() {
 }
 // Turn a page 90° clockwise. Its shapes turn with it, so they stay on the
 // same content: a display point (x, y) of a W×H page goes to (H − y, x).
+// A picture page keeps its upright paper: the picture turns on it and is laid
+// out again, and the shapes go where the picture under them goes (scaled too).
 function rotateEntry(p) {
+  const { sizes } = S.sources.get(p.src);
+  if (sizes) {
+    const from = p.turn || 0;
+    p.size = sizes[p.index];
+    p.turn = (from + 90) % 360;
+    const m = A.turnMatrix(p.size, from, p.turn, p.zoom);
+    for (const s of p.shapes) Object.assign(s, A.turnShape(s, m, p.w, p.h));
+    return;
+  }
   const H = p.h;
   for (const s of p.shapes) {
     const n = { x1: H - s.y1, y1: s.x1, x2: H - s.y2, y2: s.x2 };

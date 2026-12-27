@@ -141,6 +141,10 @@ async function main() {
     await pictureHeicFailureTest(browser, base);
     await pictureHeicWorkerTest(browser, base);
     await pictureFlowTest(browser, base, pdfjs);
+    await pictureTurnScreensTest(browser, base);
+    await pictureTurnShapesTest(browser, base);
+    await pictureTurnViewsTest(browser, base);
+    await pictureTurnOutputTest(browser, base, pdfjs);
     await pictureFreezeTest(browser, base);
   } finally {
     await browser.close();
@@ -1344,7 +1348,8 @@ async function pictureBoxes(pdfjs, bytes) {
       else if (op === 'transform') ctm = mul(ol.argsArray[i], ctm);
       else if (op === 'paintImageXObject') {
         const im = await new Promise(r => page.objs.get(ol.argsArray[i][0], r));
-        found.push({ mm: [mmOf(ctm[0]), mmOf(ctm[3]), mmOf(ctm[4]), mmOf(page.view[3] - ctm[5] - ctm[3])], px: [im.width, im.height] });
+        const [a, b, c, d, e, f] = ctm, w = Math.abs(a) + Math.abs(c), h = Math.abs(b) + Math.abs(d); // multiples of 90°
+        found.push({ mm: [mmOf(w), mmOf(h), mmOf(e + Math.min(0, a) + Math.min(0, c)), mmOf(page.view[3] - (f + Math.min(0, b) + Math.min(0, d)) - h)], px: [im.width, im.height] });
       }
     }
     const vp = page.getViewport({ scale: 1 }); // as shown: /Rotate applied
@@ -1369,7 +1374,7 @@ async function pictureLayoutTest(browser, base, pdfjs) {
   const near1 = (a, b, e) => a.every((v, i) => Math.abs(v - b[i]) <= e);
   // [file, expected mm box (width, height, x, top), expected kept pixels]
   for (const [f, mm, px] of [
-    ['photo-4032x3024.jpg', [190, 142.5, 10, 10], [2244, 1683]],
+    ['photo-4032x3024.jpg', [190, 142.5, 10, 10], [2992, 2244]],
     ['tall-4000x6000.png', [184.667, 277, 12.667, 10], [2181, 3272]],
     ['small-300x200.png', [190, 126.667, 10, 10], [300, 200]],
     ['photo-4032x3024-exif6.jpg', [190, 253.333, 10, 10], [2244, 2992]],
@@ -1625,13 +1630,19 @@ async function pictureHeicWorkerTest(browser, base) {
   await pg2.close();
 }
 
-// Pictures as pages like any other: turn one, draw a box on another, download
-// the original and the 300 dpi version
+// Pictures through both downloads: one turned with a box on it, a box in the
+// empty strip of another; the original and the 300 dpi version
 async function pictureFlowTest(browser, base, pdfjs) {
   const pg = await newPage(browser, base);
   await pg.setInputFiles('#file-input', ['photo-4032x3024.jpg', 'small-300x200.png', 'tall-4000x6000.png'].map(IMG));
   await waitPages(pg, 3);
-  // page 2 (the small picture) turned right; page 1 gets a red box in the empty strip below the picture
+  // page 2 (the small picture): a box on its red quarter, then turned right; page 1 gets a red box in the empty strip below the picture
+  const hm = x => x / 25.4 * 72;
+  await cardAt(pg, 1).dblclick();
+  await editorReady(pg);
+  await setStyle(pg, { tool: 'rect', fill: 'black', stroke: null });
+  await dragPts(pg, hm(40), hm(30), hm(70), hm(55));
+  await pg.keyboard.press('Escape');
   await cardAt(pg, 1).click();
   await pg.keyboard.press('r');
   await cardAt(pg, 0).dblclick();
@@ -1639,7 +1650,6 @@ async function pictureFlowTest(browser, base, pdfjs) {
   await setStyle(pg, { tool: 'rect', fill: 'red', stroke: null });
   await dragPts(pg, 100, 500, 300, 600);
   await pg.keyboard.press('Escape');
-  const hm = x => x / 25.4 * 72;
   for (const dpi of [0, 300]) {
     const { file, suggested } = await download(pg, `pictures-flow-${dpi}.pdf`, dpi, 60000);
     const label = dpi ? '300 dpi' : 'original';
@@ -1649,29 +1659,317 @@ async function pictureFlowTest(browser, base, pdfjs) {
     check(`${label}: three pages`, doc.numPages === 3, doc.numPages);
     const sizes = [];
     for (let n = 1; n <= 3; n++) { const vp = (await doc.getPage(n)).getViewport({ scale: 1 }); sizes.push([mmOf(vp.width), mmOf(vp.height)].map(v => Math.round(v))); }
-    check(`${label}: A4 portrait, the turned page landscape`, JSON.stringify(sizes) === JSON.stringify([[210, 297], [297, 210], [210, 297]]), JSON.stringify(sizes));
+    check(`${label}: A4 portrait, the turned page too`, JSON.stringify(sizes) === JSON.stringify([[210, 297], [210, 297], [210, 297]]), JSON.stringify(sizes));
     // PDFKit (macOS) draws the file: picture corners and the box, where the preview puts them
-    const frac = (page, x, y) => ({ page, x: x / (page === 2 ? 297 : 210), y: y / (page === 2 ? 210 : 297) });
+    const frac = (page, x, y) => ({ page, x: x / 210, y: y / 297 });
+    // the turned picture's place; the box, drawn at 40,30–70,55 mm, is now at 131.7,53.7–168.2,97.5
+    const turned = [12.667, 10, 197.333, 287];
     const kit = pdfkitColors(file, [
       frac(1, 14, 14), frac(1, 196, 14), frac(1, 14, 148), frac(1, 196, 148),   // photo: red, green / blue, yellow
       { page: 1, x: 200 / 595.28, y: 550 / 841.89 }, { page: 1, x: 400 / 595.28, y: 550 / 841.89 }, // box (display pt), beside it
-      frac(2, 283, 14), frac(2, 283, 196), frac(2, 165, 14), frac(2, 165, 196), // turned: red top right, green bottom right, blue top left, yellow bottom left
+      ...cornersOf(turned).map(([x, y]) => frac(2, x, y)),                       // turned: blue, red / yellow, green
       frac(3, 17, 14), frac(3, 193, 14), frac(3, 17, 283), frac(3, 193, 283),   // tall: red, green / blue, yellow
+      frac(2, 150, 75), frac(2, 125, 75), frac(2, 180, 75), frac(2, 150, 45), frac(2, 150, 110), // the box, then left, right, above and below it
+      frac(2, 105, 5), frac(2, 6, 148), frac(2, 204, 148), frac(2, 105, 292),   // outside the turned picture
     ]);
     if (kit) {
       const want = [CARD.red, CARD.green, CARD.blue, CARD.yellow];
       check(`${label}: page 1 picture corners`, want.every((c, i) => close(kit[i].rgb, c, 40)), JSON.stringify(kit.slice(0, 4).map(k => k.rgb)));
       check(`${label}: page 1 box where it was drawn`, close(kit[4].rgb, RGB.red) && !close(kit[5].rgb, RGB.red, 40), JSON.stringify([kit[4].rgb, kit[5].rgb]));
-      check(`${label}: page 2 turned right: corners moved with it`, [CARD.red, CARD.green, CARD.blue, CARD.yellow].every((c, i) => close(kit[6 + i].rgb, c, 40)), JSON.stringify(kit.slice(6, 10).map(k => k.rgb)));
+      check(`${label}: page 2 turned right on its paper: blue, red / yellow, green`, TURNED[90].every((c, i) => close(kit[6 + i].rgb, CARD[c], 40)), JSON.stringify(kit.slice(6, 10).map(k => k.rgb)));
+      check(`${label}: page 2 box still on the red quarter`, close(kit[14].rgb, RGB.black) && kit.slice(15, 19).every(k => close(k.rgb, CARD.red, 40)), JSON.stringify(kit.slice(14, 19).map(k => k.rgb)));
+      check(`${label}: page 2 white around the turned picture`, kit.slice(19, 23).every(k => close(k.rgb, RGB.white, 12)), JSON.stringify(kit.slice(19, 23).map(k => k.rgb)));
       check(`${label}: page 3 picture corners`, want.every((c, i) => close(kit[10 + i].rgb, c, 40)), JSON.stringify(kit.slice(10, 14).map(k => k.rgb)));
     }
+    const boxes = await pictureBoxes(pdfjs, new Uint8Array(fs.readFileSync(file)));
     if (dpi) {
-      const boxes = await pictureBoxes(pdfjs, new Uint8Array(fs.readFileSync(file)));
-      const wantW = [2480, 3508, 2480]; // 210 mm, 297 mm (the turned page), 210 mm at 300 dpi
-      check('300 dpi: one image per page, sized for 300 dpi', boxes.every((b, i) => b.images.length === 1 && Math.abs(b.images[0].px[0] - wantW[i]) <= 2), JSON.stringify(boxes.map(b => b.images.map(im => im.px))));
+      check('300 dpi: one image per page, sized for 300 dpi', boxes.every(b => b.images.length === 1 && Math.abs(b.images[0].px[0] - 2480) <= 2), JSON.stringify(boxes.map(b => b.images.map(im => im.px)))); // 210 mm at 300 dpi
+    } else {
+      check('original: one picture per page, the turned one laid out again', boxes.every(b => b.images.length === 1) && [184.667, 277, 12.667, 10].every((v, i) => Math.abs(v - boxes[1].images[0].mm[i]) <= 0.05), JSON.stringify(boxes));
+      check('original: the photo keeps the pixels a turn would need', [2992, 2244].every((v, i) => Math.abs(v - boxes[0].images[0].px[i]) <= 1), JSON.stringify(boxes[0].images[0].px));
     }
   }
   check('no page errors (picture flow)', pg.errors.length === 0, pg.errors.join(' | '));
+  await pg.close();
+}
+
+// ---- 向右轉 on a picture page: the picture turns on its upright paper ----
+// colours at the picture's top left, top right, bottom left, bottom right after each turn
+const TURNED = { 0: ['red', 'green', 'blue', 'yellow'], 90: ['blue', 'red', 'yellow', 'green'], 180: ['yellow', 'blue', 'green', 'red'], 270: ['green', 'yellow', 'red', 'blue'] };
+// where tall-4000x6000.png then sits, mm: [x1, y1, x2, y2]
+const TALL = { 0: [12.667, 10, 197.333, 287], 90: [10, 10, 200, 136.667], 180: [12.667, 10, 197.333, 287], 270: [10, 10, 200, 136.667] };
+// What the tool itself drew into `sel` (no page is rendered here): the colour
+// names a tenth inside the box's four corners, then 3 mm outside and 3 mm
+// inside the middle of each side
+function screenColors(pg, sel, [x1, y1, x2, y2]) {
+  const dx = (x2 - x1) / 10, dy = (y2 - y1) / 10, mx = (x1 + x2) / 2 + 8, my = (y1 + y2) / 2 + 8;
+  const at = [[x1 + dx, y1 + dy], [x2 - dx, y1 + dy], [x1 + dx, y2 - dy], [x2 - dx, y2 - dy],
+    [mx, y1 - 3], [x2 + 3, my], [mx, y2 + 3], [x1 - 3, my], [mx, y1 + 3], [x2 - 3, my], [mx, y2 - 3], [x1 + 3, my]];
+  return pg.evaluate(({ sel, at, card }) => {
+    const cv = document.querySelector(sel);
+    if (!cv || !cv.width || cv.style.visibility === 'hidden') return ['nothing drawn'];
+    const g = cv.getContext('2d');
+    return at.map(([x, y]) => {
+      const c = Array.from(g.getImageData(Math.round(x / 210 * cv.width), Math.round(y / 297 * cv.height), 1, 1).data.slice(0, 3));
+      return (Object.entries({ ...card, white: [255, 255, 255] }).find(([, v]) => v.every((n, i) => Math.abs(n - c[i]) <= 40)) || [c.join('/')])[0];
+    });
+  }, { sel, at, card: CARD });
+}
+// waits for the screen to show the picture in this place and turn; returns the last look
+async function shows(pg, sel, box, turn) {
+  let c, ok = false;
+  for (const end = Date.now() + 5000; !ok && Date.now() < end;) {
+    c = await screenColors(pg, sel, box);
+    ok = c.length === 12 && TURNED[turn].every((n, i) => c[i] === n) && c.slice(4, 8).every(n => n === 'white') && c.slice(8).every(n => n !== 'white');
+    if (!ok) await pg.waitForTimeout(50);
+  }
+  return { ok, detail: c.join() };
+}
+const cardCanvas = i => `#grid .card[data-uid]:nth-child(${i + 1}) canvas`;
+const pageState = (pg, i) => pg.evaluate(i => { const p = window.__pdfTool.S.pages[i]; return p && { w: p.w, h: p.h, rot: p.rot || 0, rotate: p.rotate, shapes: p.shapes }; }, i);
+const uprightA4 = p => near(p.w, 595.28) && near(p.h, 841.89) && p.rot === 0 && p.rotate === 0;
+const ptOf = v => v / 25.4 * 72;
+// put one shape on S.pages[i], corners in mm
+const putShape = (pg, i, box, id = 't1') => pg.evaluate(({ i, b, id }) => { window.__pdfTool.S.pages[i].shapes.push({ id, type: 'rect', x1: b[0], y1: b[1], x2: b[2], y2: b[3], fill: 'black', stroke: null, width: 2 }); window.__pdfTool.render(); }, { i, b: box.map(ptOf), id });
+const shapeMm = async (pg, i) => { const s = (await pageState(pg, i)).shapes[0]; return s && [s.x1, s.y1, s.x2, s.y2].map(mmOf); };
+const sameMm = (a, b, tol = 0.05) => !!a && a.every((v, i) => Math.abs(v - b[i]) <= tol);
+const mmText = a => a && a.map(v => v.toFixed(3)).join(' ');
+const THREE = ['photo-4032x3024.jpg', 'small-300x200.png', 'tall-4000x6000.png'];
+
+// Four turns of the third picture, on the tool's own screens
+async function pictureTurnScreensTest(browser, base) {
+  const pg = await newPage(browser, base);
+  await pg.setInputFiles('#file-input', THREE.map(IMG));
+  await waitPages(pg, 3);
+  await cardAt(pg, 2).click();
+  let look = await shows(pg, '#pv-canvas', TALL[0], 0);
+  check('before turning: the preview shows the third picture upright', look.ok, look.detail);
+  for (const turn of [90, 180, 270, 0]) {
+    await pg.keyboard.press('r');
+    look = await shows(pg, cardCanvas(2), TALL[turn], turn);
+    check(`turned to ${turn}: the step-2 thumbnail`, look.ok, look.detail);
+    look = await shows(pg, '#pv-canvas', TALL[turn], turn);
+    check(`turned to ${turn}: the preview`, look.ok, look.detail);
+    const p = await pageState(pg, 2);
+    check(`turned to ${turn}: the page stays upright A4`, uprightA4(p), JSON.stringify(p));
+    if (turn === 90 || turn === 270) {
+      await cardAt(pg, 2).dblclick();
+      await editorReady(pg);
+      look = await shows(pg, '#ed-canvas', TALL[turn], turn);
+      check(`turned to ${turn}: the shape editor`, look.ok, look.detail);
+      await pg.keyboard.press('Escape');
+    }
+  }
+  // pressed again while the turn before is still being drawn: the last one wins on every screen
+  await pg.evaluate(async () => { for (let k = 0; k < 3; k++) { document.getElementById('rotate-btn').click(); await new Promise(r => setTimeout(r, 4)); } });
+  look = await shows(pg, cardCanvas(2), TALL[270], 270);
+  check('three quick turns: the thumbnail ends up at 270', look.ok, look.detail);
+  look = await shows(pg, '#pv-canvas', TALL[270], 270);
+  check('three quick turns: the preview ends up at 270', look.ok, look.detail);
+  check('turning shows no 轉換中 card and reads nothing again', await pg.locator('.card.loading').count() === 0);
+  look = await shows(pg, cardCanvas(1), [10, 10, 200, 136.667], 0);
+  check('the other pictures are not turned', look.ok, look.detail);
+  check('no page errors (picture turn)', pg.errors.length === 0, pg.errors.join(' | '));
+  await pg.close();
+}
+
+// Shapes turn, scale and move with the picture under them (mm; worked out by hand)
+async function pictureTurnShapesTest(browser, base) {
+  const pg = await newPage(browser, base);
+  await pg.setInputFiles('#file-input', IMG('photo-4032x3024.jpg'));
+  await waitPages(pg, 1);
+  await cardAt(pg, 0).click();
+  const clear = () => pg.evaluate(() => { window.__pdfTool.S.pages[0].shapes = []; });
+  const press = async (n = 1) => { for (let k = 0; k < n; k++) await pg.keyboard.press('r'); return shapeMm(pg, 0); };
+  await putShape(pg, 0, [20, 20, 60, 40]);
+  let got = await press();
+  check('box on the picture, turned once', sameMm(got, [160, 23.333, 186.667, 76.667]), mmText(got));
+  got = await press(3);
+  check('box on the picture, back after four turns', sameMm(got, [20, 20, 60, 40]), mmText(got));
+  await clear();
+  await putShape(pg, 0, [20, 200, 60, 220]);
+  got = await press();
+  check('box in the strip below: moved back onto the page', sameMm(got, [0, 23.333, 26.667, 76.667]), mmText(got));
+  await pg.keyboard.press('Control+z');
+  got = await shapeMm(pg, 0);
+  check('undo puts that box back in the strip', sameMm(got, [20, 200, 60, 220], 0.001), mmText(got));
+  check('undo label of a turn', await toastText(pg) === '已復原：向右轉 1 頁', await toastText(pg));
+  let look = await shows(pg, '#pv-canvas', [10, 10, 200, 152.5], 0);
+  check('undo turns the picture back', look.ok, look.detail);
+  // 縮放 +10%: shapes are placed on the scaled page
+  await clear();
+  await cardAt(pg, 0).click();
+  await pg.evaluate(() => { const e = document.getElementById('adj-zoom'); e.value = 10; e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })); });
+  await putShape(pg, 0, [11.5, 7.15, 55.5, 29.15]);
+  await cardAt(pg, 0).click();
+  got = await press();
+  check('縮放 +10%: the box follows the scaled picture', sameMm(got, [165.5, 10.817, 194.833, 69.483]), mmText(got));
+  check('縮放 is kept after a turn', await pg.evaluate(() => window.__pdfTool.S.pages[0].zoom) === 10 && (await cardAt(pg, 0).locator('.adj').textContent()) === '縮放 +10%');
+  check('no page errors (picture turn, shapes)', pg.errors.length === 0, pg.errors.join(' | '));
+  await pg.close();
+
+  // No formula: a box drawn over most of the red quarter covers most of the red
+  // quarter after each turn, with and without 縮放. What is under it is read
+  // from the preview's own canvas, where it is from the drawn shape. (Enlarged,
+  // the red quarter loses a strip at the paper's edge in some turns: a looser share.)
+  for (const zoom of [0, 10]) {
+    const p2 = await newPage(browser, base);
+    await p2.setInputFiles('#file-input', IMG('photo-4032x3024.jpg'));
+    await waitPages(p2, 1);
+    await cardAt(p2, 0).click();
+    if (zoom) await p2.evaluate(z => { const e = document.getElementById('adj-zoom'); e.value = z; e.dispatchEvent(new Event('input', { bubbles: true })); e.dispatchEvent(new Event('change', { bubbles: true })); }, zoom);
+    await cardAt(p2, 0).dblclick();
+    await editorReady(p2);
+    await setStyle(p2, { tool: 'rect', fill: 'black', stroke: null });
+    await dragPts(p2, ptOf(15), ptOf(15), ptOf(95), ptOf(70));
+    await p2.keyboard.press('Escape');
+    await cardAt(p2, 0).click();
+    const under = () => p2.evaluate(red => {
+      const cv = document.getElementById('pv-canvas'), g = cv.getContext('2d');
+      const page = cv.getBoundingClientRect(), s = document.querySelector('#pv-svg rect').getBoundingClientRect();
+      const px = (x, y) => Array.from(g.getImageData(Math.round((x - page.left) / page.width * cv.width), Math.round((y - page.top) / page.height * cv.height), 1, 1).data.slice(0, 3));
+      const isRed = c => red.every((v, i) => Math.abs(v - c[i]) <= 40);
+      const pts = [];
+      for (const fx of [0.03, 0.5, 0.97]) for (const fy of [0.03, 0.5, 0.97]) pts.push(px(s.left + fx * s.width, s.top + fy * s.height));
+      // share of all red pixels on the page that lie under the box
+      const d = g.getImageData(0, 0, cv.width, cv.height).data;
+      let all = 0, covered = 0;
+      for (let y = 0; y < cv.height; y += 3) for (let x = 0; x < cv.width; x += 3) {
+        const i = (y * cv.width + x) * 4;
+        if (!isRed([d[i], d[i + 1], d[i + 2]])) continue;
+        all++;
+        const X = page.left + x / cv.width * page.width, Y = page.top + y / cv.height * page.height;
+        if (X >= s.left && X <= s.right && Y >= s.top && Y <= s.bottom) covered++;
+      }
+      return { onRed: pts.filter(isRed).length, share: covered / all };
+    }, CARD.red);
+    // the preview has caught up when it shows the red quarter in its new corner
+    const box = t => { const b = t % 180 ? [10, 10, 200, 263.333] : [10, 10, 200, 152.5], k = 1 + zoom / 100; return [105 + (b[0] - 105) * k, 148.5 + (b[1] - 148.5) * k, 105 + (b[2] - 105) * k, 148.5 + (b[3] - 148.5) * k]; };
+    const ready = async t => { for (const end = Date.now() + 5000; Date.now() < end; await p2.waitForTimeout(50)) { const c = await screenColors(p2, '#pv-canvas', box(t)); if (TURNED[t].every((n, i) => c[i] === n)) return true; } return false; };
+    const before = await ready(0) && await under();
+    check(`縮放 ${zoom}: control: the box covers most of the red quarter`, before && before.onRed === 9 && before.share > 0.5 && before.share < 0.8, JSON.stringify(before));
+    for (const t of [90, 180, 270]) {
+      await p2.keyboard.press('r');
+      const u = await ready(t) && await under();
+      check(`縮放 ${zoom}, turned to ${t}: the box still covers the same part of the red quarter`, u && u.onRed === 9 && Math.abs(u.share - before.share) < (zoom ? 0.05 : 0.03), JSON.stringify([before, u]));
+    }
+    await p2.close();
+  }
+}
+
+// Step 1, copies, un-ticking, deleting, undo, mixed selections, the editor
+async function pictureTurnViewsTest(browser, base) {
+  const pg = await newPage(browser, base);
+  await pg.setInputFiles('#file-input', [fx('a4-portrait.pdf'), IMG('tall-4000x6000.png')]);
+  await waitPages(pg, 4);
+  await waitThumbs(pg);
+  // a PDF page and a picture turned together: each its own way, one undo step
+  await putShape(pg, 3, [20, 20, 60, 40]);
+  await cardAt(pg, 0).click();
+  await cardAt(pg, 3).click({ modifiers: ['ControlOrMeta'] });
+  const undoSteps = () => pg.evaluate(() => window.__pdfTool.S.undo.length);
+  const steps = await undoSteps();
+  await pg.keyboard.press('r');
+  const [a, b] = [await pageState(pg, 0), await pageState(pg, 3)];
+  check('mixed selection: the PDF page turns as a whole', near(a.w, 841.89) && near(a.h, 595.28) && a.rot === 90 && a.rotate === 90, JSON.stringify(a));
+  let look = await shows(pg, cardCanvas(3), TALL[90], 90);
+  check('mixed selection: the picture turns on its paper', uprightA4(b) && look.ok, `${JSON.stringify(b)} ${look.detail}`);
+  check('mixed selection: one undo step', await undoSteps() === steps + 1);
+  await pg.keyboard.press('Control+z');
+  check('mixed selection: undo label counts both', await toastText(pg) === '已復原：向右轉 2 頁', await toastText(pg));
+  look = await shows(pg, cardCanvas(3), TALL[0], 0);
+  check('mixed selection: undo brings both back', look.ok && (await pageState(pg, 0)).rot === 0 && sameMm(await shapeMm(pg, 3), [20, 20, 60, 40]), look.detail);
+
+  // step 1 shows the picture as it came, without the shapes of the turned page
+  const tile = '#groups .group:nth-of-type(2) .tile';
+  await pg.click('#step1-tab');
+  check('control: step 1 draws the shape of an unturned picture', await pg.locator(`${tile} svg > *`).count() >= 1);
+  await pg.click('#step2-tab');
+  await cardAt(pg, 3).click();
+  await pg.keyboard.press('r');
+  await shows(pg, cardCanvas(3), TALL[90], 90);
+  const turnedBox = await shapeMm(pg, 3);
+  await pg.click('#step1-tab');
+  look = await shows(pg, `${tile} canvas`, TALL[0], 0);
+  check('step 1 thumbnail of a turned picture: as it came', look.ok, look.detail);
+  check('step 1 thumbnail of a turned picture: no shapes', await pg.locator(`${tile} svg > *`).count() === 0);
+  await pg.locator(tile).click();
+  look = await shows(pg, '#pv-canvas', TALL[0], 0);
+  check('step 1 preview of a turned picture: as it came, no shapes', look.ok && await pg.locator('#pv-svg > *').count() === 0, look.detail);
+
+  // un-ticked and ticked again: turn and shapes are kept
+  await pg.locator(`${tile} input`).click();
+  check('un-ticked: the picture is out', await pg.evaluate(() => window.__pdfTool.S.pages.length) === 3);
+  await pg.locator(`${tile} input`).click();
+  await pg.click('#step2-tab');
+  look = await shows(pg, cardCanvas(3), TALL[90], 90);
+  check('ticked again: still turned, with its shape', look.ok && sameMm(await shapeMm(pg, 3), turnedBox), look.detail);
+
+  // the editor open while the turn is undone
+  await cardAt(pg, 3).click();
+  await pg.keyboard.press('r');
+  await cardAt(pg, 3).dblclick();
+  await editorReady(pg);
+  look = await shows(pg, '#ed-canvas', TALL[180], 180);
+  check('control: the editor shows 180', look.ok, look.detail);
+  await pg.keyboard.press('Control+z');
+  look = await shows(pg, '#ed-canvas', TALL[90], 90);
+  check('undo with the editor open: it shows the turn before', look.ok && sameMm(await shapeMm(pg, 3), turnedBox), look.detail);
+  await pg.keyboard.press('Escape');
+
+  // a copy takes the turn and the shapes along, then goes its own way
+  await cardAt(pg, 3).click();
+  await pg.click('#dup-btn');
+  look = await shows(pg, cardCanvas(4), TALL[90], 90);
+  check('copy: same turn and shape', look.ok && sameMm(await shapeMm(pg, 4), turnedBox), look.detail);
+  await pg.keyboard.press('r'); // the copy is selected
+  look = await shows(pg, cardCanvas(4), TALL[180], 180);
+  check('copy turned on: 180', look.ok, look.detail);
+  look = await shows(pg, cardCanvas(3), TALL[90], 90);
+  check('the one it was copied from stays at 90, shape too', look.ok && sameMm(await shapeMm(pg, 3), turnedBox), look.detail);
+
+  // deleted in step 2, then ticked again in step 1: a new page, not turned
+  await cardAt(pg, 3).click();
+  await cardAt(pg, 4).click({ modifiers: ['Shift'] });
+  await pg.keyboard.press('Delete');
+  await pg.click('#step1-tab');
+  await pg.locator(`${tile} input`).click();
+  await pg.click('#step2-tab');
+  look = await shows(pg, cardCanvas(3), TALL[0], 0);
+  check('deleted and ticked again: a new page, unturned, no shapes', look.ok && (await pageState(pg, 3)).shapes.length === 0, look.detail);
+  check('no page errors (picture turn, views)', pg.errors.length === 0, pg.errors.join(' | '));
+  await pg.close();
+}
+
+// The original output at 180° and 270° (90° is in pictureFlowTest), a copy
+// turned further than its original, and another paper size
+async function pictureTurnOutputTest(browser, base, pdfjs) {
+  const pg = await newPage(browser, base);
+  await pg.setInputFiles('#file-input', IMG('tall-4000x6000.png'));
+  await waitPages(pg, 1);
+  await cardAt(pg, 0).click();
+  await pg.keyboard.press('r');
+  await pg.keyboard.press('r');
+  await pg.click('#dup-btn');
+  await pg.keyboard.press('r');
+  const { file } = await download(pg, 'picture-turns.pdf');
+  const boxes = await pictureBoxes(pdfjs, new Uint8Array(fs.readFileSync(file)));
+  for (const [i, turn] of [[0, 180], [1, 270]]) {
+    const [x1, y1, x2, y2] = TALL[turn], b = boxes[i];
+    check(`original, ${turn}: A4 portrait, one picture in its place`, sameMm(b.size, [210, 297], 0.1) && b.images.length === 1 && sameMm(b.images[0].mm, [x2 - x1, y2 - y1, x1, y1]), JSON.stringify(b));
+    const kit = pdfkitColors(file, cornersOf(TALL[turn]).map(([x, y]) => ({ page: i + 1, x: x / 210, y: y / 297 })));
+    if (kit) check(`original, ${turn}: ${TURNED[turn].join()}`, TURNED[turn].every((c, k) => close(kit[k].rgb, CARD[c], 40)), JSON.stringify(kit.map(k => k.rgb)));
+  }
+  // B5 (182 × 257 mm): the whole page scaled by 257/297 and centred, still portrait
+  await pg.click('#download-btn');
+  await pg.selectOption('#dl-paper', 'B5');
+  const [dl] = await Promise.all([pg.waitForEvent('download'), pg.click('#dl-ok')]);
+  const b5 = path.join(OUT, 'picture-turns-b5.pdf');
+  await dl.saveAs(b5);
+  const [p1, p2] = await pictureBoxes(pdfjs, new Uint8Array(fs.readFileSync(b5)));
+  const k = 257 / 297, ox = (182 - 210 * k) / 2;
+  check('B5: portrait, the turned picture scaled with its page', sameMm(p1.size, [182, 257], 0.1) && sameMm(p1.images[0].mm, [184.667 * k, 277 * k, ox + 12.667 * k, 10 * k]) && sameMm(p2.images[0].mm, [190 * k, 126.667 * k, ox + 10 * k, 10 * k]), JSON.stringify([p1, p2]));
+  check('no page errors (picture turn, output)', pg.errors.length === 0, pg.errors.join(' | '));
   await pg.close();
 }
 

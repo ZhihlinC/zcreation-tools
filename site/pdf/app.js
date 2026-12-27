@@ -222,8 +222,8 @@ function uprightSize(file) {
 // HEIC: the decoder runs in its own worker, started by the first HEIC file and
 // closed once no batch has a HEIC file left to convert: its wasm memory only
 // ever grows, and ending the worker is the one way to give it back.
-// If it cannot load, the file that needed it is reported like any unreadable
-// picture; the rest of the page is untouched.
+// If it cannot load, or breaks off while decoding, the file that needed it is
+// reported like any unreadable picture; the rest of the page is untouched.
 let heicWorker = null;
 let heicSeq = 0;
 let heicLeft = 0; // HEIC files not converted yet, over all batches being added
@@ -238,10 +238,11 @@ function decodeHeic(bytes) {
       if (e.data.error) p.reject(new Error(e.data.error)); else p.resolve(e.data);
     };
     w.onerror = e => {
+      if (heicWorker !== w) return; // ended already: an error it sent before that still arrives
       console.error(e);
       heicWorker = null; // the next HEIC file tries again
       w.terminate();
-      for (const p of heicWaiting.values()) p.reject(new Error('the HEIC decoder did not load'));
+      for (const p of heicWaiting.values()) p.reject(new Error(e.message || 'the HEIC decoder did not load'));
       heicWaiting.clear();
     };
   }

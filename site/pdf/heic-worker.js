@@ -12,6 +12,11 @@ const ready = new Promise((resolve, reject) => {
   lib = libheif({ locateFile: f => 'vendor/heic/' + f, onRuntimeInitialized: resolve, onAbort: reject });
 });
 
+// display() decodes in a timer of its own: what is thrown there never comes back
+// to the code below. Thrown again here, it reaches the page as the worker's
+// error event, and the page starts a new worker.
+self.onunhandledrejection = e => { throw e.reason; };
+
 self.onmessage = async e => {
   const { id, bytes } = e.data;
   let decoder, images = [];

@@ -38,6 +38,8 @@ const toastText = async pg => { await pg.waitForSelector('#toast:not([hidden])')
 async function waitThumbs(pg) {
   await pg.waitForFunction(() => [...document.querySelectorAll('#grid .card[data-uid] canvas')].slice(0, 12).every(c => c.style.visibility !== 'hidden'), null, { timeout: 15000 });
 }
+// false when `ok` has not become true in time: the check that asked prints its own FAIL
+const until = async (ok, ms = 10000) => { for (const end = Date.now() + ms; Date.now() < end; await new Promise(r => setTimeout(r, 25))) if (await ok()) return true; return false; };
 async function editorReady(pg) { await pg.waitForFunction(() => document.getElementById('ed-svg').dataset.ready === '1'); }
 async function curPage(pg) { return pg.evaluate(() => { const { S } = window.__pdfTool; const t = document.getElementById('ed-pos').textContent; return S.pages[Number(t.split(' / ')[0]) - 1]; }); }
 // display points on the open editor page → screen coordinates
@@ -139,6 +141,7 @@ async function main() {
     await pictureOrientationTest(browser, base);
     await pictureGroupTest(browser, base);
     await pictureKindsTest(browser, base);
+    await pictureHeicBreakTest(browser, base);
     await pictureHeicFailureTest(browser, base);
     await pictureHeicWorkerTest(browser, base);
     await pictureFlowTest(browser, base, pdfjs);
@@ -1145,7 +1148,6 @@ async function cjkTest(browser, base) {
 // moment it appears until it goes, whichever step is open, and when nothing
 // could be added the start screen comes back.
 async function firstAddTest(browser, base) {
-  const until = async (ok, ms = 10000) => { for (const end = Date.now() + ms; Date.now() < end; await new Promise(r => setTimeout(r, 25))) if (await ok()) return true; return false; };
   const png = fs.readFileSync(IMG('small-300x200.png'));
   const file = (name, mimeType, buffer) => ({ name, mimeType, buffer });
   for (const [label, files, stages, pages] of [
@@ -1448,6 +1450,7 @@ async function fileColors(pdfjs, file, n, ptsMm) {
 }
 const areColors = (rgbs, names) => names.every((n, i) => close(rgbs[i], CARD[n] || RGB[n], 40));
 const waitPages = (pg, n) => pg.waitForFunction(n => window.__pdfTool.S.pages.length === n, n, { timeout: 60000 });
+const heicWorkers = pg => pg.workers().filter(w => w.url().endsWith('/heic-worker.js')).length;
 const errorsText = pg => pg.textContent('#errors');
 const idx = (names, n) => names.indexOf(n);
 
@@ -1675,6 +1678,59 @@ async function pictureKindsTest(browser, base) {
   await pg3.close();
 }
 
+// The decoder breaks off half way through a picture: inside the timer it decodes
+// in, so nothing comes back to the code that asked. `decode` is what the first
+// worker's decoder does instead; the workers after it get the real one.
+async function breakDecoder(pg, decode) {
+  let served = 0;
+  const lib = fs.readFileSync(path.join(__dirname, '../../site/pdf/vendor/heic/libheif.js'), 'utf8');
+  await pg.route('**/vendor/heic/libheif.js', r => (served++ ? r.continue() : r.fulfill({ contentType: 'text/javascript', body: `${lib}\n;{ const make = libheif; libheif = o => Object.assign(make(o), { heif_js_decode_image2: ${decode} }); }` })));
+}
+async function pictureHeicBreakTest(browser, base) {
+  const unreadable = n => `${n}：無法讀取這張圖片（可以把檔案交給提供這個工具的人看看）`;
+  const read = f => fs.readFileSync(IMG(f));
+  const settled = pg => until(() => pg.evaluate(() => !document.querySelector('.card.loading')), 15000);
+  const names = pg => pg.evaluate(() => [...window.__pdfTool.S.sources.values()].map(s => s.fileNames.join()).join(' / '));
+  const pg = await newPage(browser, base);
+  const logged = [];
+  pg.on('console', m => { if (m.type() === 'error') logged.push(m.text()); });
+  await breakDecoder(pg, "() => { throw new Error('broke off half way'); }");
+  await pg.setInputFiles('#file-input', [
+    { name: 'heic-1.heic', mimeType: 'image/heic', buffer: read('heic-1.heic') }, { name: 'heic-6.heic', mimeType: 'image/heic', buffer: read('heic-6.heic') },
+    { name: 'small-300x200.png', mimeType: 'image/png', buffer: read('small-300x200.png') }, { name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('text') },
+  ]);
+  check('HEIC decoder breaks off: the batch ends, no loading card left', await settled(pg), await pg.evaluate(() => document.querySelector('.card.loading .stage')?.textContent));
+  await until(() => pg.isVisible('#errors'), 2000);
+  const t = await errorsText(pg);
+  check('HEIC decoder breaks off: the file it was decoding is reported, and only that one', t.includes(unreadable('heic-1.heic')) && !t.includes('heic-6.heic') && !t.includes('small-300x200.png'), t);
+  check('HEIC decoder breaks off: another file of the same drop still gets its message', t.includes('notes.txt：不是 PDF，也不是支援的圖片'), t);
+  check('HEIC decoder breaks off: the reason is logged', logged.some(l => l.includes('heic-1.heic') && l.includes('broke off half way')), logged.join(' | '));
+  check('HEIC decoder breaks off: the other pictures of the batch are added, HEIC too', await names(pg) === 'heic-6.heic,small-300x200.png', await names(pg));
+  await pg.setInputFiles('#file-input', IMG('heic-plain.heic'));
+  await settled(pg);
+  check('HEIC decoder breaks off: a HEIC file added later is converted', (await names(pg)).endsWith(' / heic-plain.heic'), await names(pg));
+  check('HEIC decoder breaks off: no worker left running', await until(() => heicWorkers(pg) === 0, 3000), heicWorkers(pg));
+  await pg.close();
+
+  // Two batches in the decoder when it breaks off: it sends two errors, both
+  // before the page can end it. The first one ends it, and heic-6 goes straight
+  // to a new worker (its bytes are at hand, so that happens before the second
+  // error arrives), which has to be left alone.
+  const pg2 = await newPage(browser, base);
+  await breakDecoder(pg2, "() => new Promise((_, no) => { (self.held ||= []).push(no); if (self.held.length === 2) for (const no of self.held) no(new Error('broke off')); })");
+  await pg2.evaluate(b64 => {
+    const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0)).buffer, real = Blob.prototype.arrayBuffer;
+    Blob.prototype.arrayBuffer = function () { return this.name === 'heic-6.heic' ? Promise.resolve(bytes) : real.call(this); };
+  }, read('heic-6.heic').toString('base64'));
+  await pg2.setInputFiles('#file-input', [IMG('heic-1.heic'), IMG('heic-6.heic')]);
+  await pg2.setInputFiles('#file-input', IMG('heic-2.heic'));
+  check('HEIC decoder breaks off under two batches: both end', await settled(pg2));
+  const t2 = await errorsText(pg2);
+  check('HEIC decoder breaks off under two batches: its second error leaves the new worker alone', await names(pg2) === 'heic-6.heic' && !t2.includes('heic-6.heic'), `${await names(pg2)}; ${t2}`);
+  check('HEIC decoder breaks off under two batches: no worker left running', await until(() => heicWorkers(pg2) === 0, 3000), heicWorkers(pg2));
+  await pg2.close();
+}
+
 // The HEIC decoder cannot load, or the file is damaged: that file is reported, the rest still works
 async function pictureHeicFailureTest(browser, base) {
   for (const [label, route] of [['the decoder script is missing', '**/vendor/heic/libheif.js'], ['the decoder wasm is missing', '**/vendor/heic/libheif.wasm'], ['the HEIC worker is missing', '**/heic-worker.js']]) {
@@ -1705,8 +1761,6 @@ async function pictureHeicFailureTest(browser, base) {
 // The HEIC decoder's worker is closed after a batch (its memory comes back),
 // started again by the next one, and never closed under a batch still using it
 async function pictureHeicWorkerTest(browser, base) {
-  const heicWorkers = pg => pg.workers().filter(w => w.url().endsWith('/heic-worker.js')).length;
-  const until = async (ok, ms) => { for (const end = Date.now() + ms; Date.now() < end; await new Promise(r => setTimeout(r, 50))) if (await ok()) return true; return false; };
   const pages = (pg, n) => until(() => pg.evaluate(n => window.__pdfTool.S.pages.length === n, n), 15000);
   const pg = await newPage(browser, base);
   let started = 0;

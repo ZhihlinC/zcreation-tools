@@ -54,7 +54,7 @@ npx playwright install chromium
 npm test                  # Node：assemble() 的頁數、順序、旋轉、圖形座標
 npm run test:browser      # Chromium：整條操作流程、下載檔比對
 npm run mutation          # 故意改壞程式（只跑 Node 部分），確認測試會失敗
-npm run mutation:browser  # 完整突變檢查（含瀏覽器，159 條用 --only 分 8 份同時跑約 12 分鐘；整批一次跑會久很多）
+npm run mutation:browser  # 完整突變檢查（含瀏覽器，175 條用 --only 分 4 份同時跑約 24 分鐘；整批一次跑會久很多）
 node make-fixtures.js images   # 只重做 fixtures/images/ 的圖片樣本（要 macOS：用 sips 和 swift；不會動到 PDF 樣本）
 ```
 

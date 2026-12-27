@@ -122,7 +122,7 @@ function layoutPage() {
   el.style.height = Math.round(p.h * k) + 'px';
   return k;
 }
-const shownAs = p => [p.uid, p.w, p.h, p.rot, p.zoom, p.margin].join();
+const shownAs = p => [p.uid, p.w, p.h, p.rot, p.turn, p.zoom, p.margin].join();
 async function showPage() {
   const p = page();
   E.shown = shownAs(p);

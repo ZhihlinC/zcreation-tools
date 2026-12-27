@@ -18,9 +18,9 @@
       <button id="step1-tab" aria-pressed="true">1 選頁</button>
       <button id="step2-tab" aria-pressed="false">2 排序與加圖形</button>
     </nav>
-    <button class="btn" id="add-btn">加入 PDF</button>
+    <button class="btn" id="add-btn">加入 PDF 或圖片</button>
     <span class="tsep" aria-hidden="true"></span>
-    <input id="file-input" type="file" accept="application/pdf,.pdf" multiple hidden>
+    <input id="file-input" type="file" accept="application/pdf,.pdf,image/jpeg,image/png,image/webp,image/gif,image/bmp,.jpg,.jpeg,.png,.webp,.gif,.bmp,.heic,.heif" multiple hidden>
     <button class="btn step2" id="rotate-btn" disabled title="選取的頁面向右轉 90°（R）">向右轉</button>
     <button class="btn step2" id="adjust-btn" disabled title="在右側預覽調整選取頁面的縮放與白邊">頁面調整</button>
     <button class="btn step2" id="delete-btn" disabled>刪除</button>
@@ -42,7 +42,7 @@
 
   <main id="grid-wrap">
     <div id="empty">
-      <p class="big">把 PDF 拖進來，或按「加入 PDF」</p>
+      <p class="big">把 PDF 或圖片拖進來，或按「加入 PDF 或圖片」</p>
       <p>檔案只在你的電腦上處理，不會上傳。</p>
       <p class="limit">有密碼或權限保護的 PDF 不受理（包括打得開、但設了權限密碼的檔案）。</p>
       <details id="notes">
@@ -89,7 +89,7 @@
       <label class="opt"><input type="radio" name="q" value="300">
         <span><b>圖片版・300 dpi（標準）</b><small>每頁轉成圖片，印出來和預覽完全一樣。</small></span></label>
       <label class="opt"><input type="radio" name="q" value="600">
-        <span><b>圖片版・600 dpi（高品質）</b><small>同上，字更銳利；下載較慢、檔案較大。</small></span></label>
+        <span><b>圖片版・600 dpi（高品質）</b><small>同上，字更銳利；檔案很大，有些印表機會印很久或卡住，一般用 300 dpi 就夠。</small></span></label>
       <label class="dl-paper"><b>紙張大小</b>
         <select id="dl-paper">
           <option value="">原始大小（每頁維持原尺寸）</option>
@@ -109,7 +109,7 @@
     </form>
   </dialog>
 
-  <div id="drop-overlay" hidden><p>放開以加入 PDF</p></div>
+  <div id="drop-overlay" hidden><p>放開以加入檔案</p></div>
   <div id="drag-ghost" hidden></div>
   <div id="insert-bar" hidden></div>
   <div id="toast" role="status" hidden></div>

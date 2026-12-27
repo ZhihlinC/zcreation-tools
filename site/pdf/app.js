@@ -50,7 +50,7 @@ const UNDO_LIMIT = 100;
 const $ = id => document.getElementById(id);
 const S = {
   sources: new Map(),   // id -> { id, name, bytes, doc }
-  pages: [],            // { uid, src, index, w, h, rotate, shapes: [] }
+  pages: [],            // { uid, src, index, w, h, rotate, shapes: [] }; rotateEntry adds rot, or turn and size on a picture page
   sel: new Set(),       // uids
   anchor: null,
   undo: [],             // { label, pages }
@@ -115,18 +115,54 @@ function showErrors(list) {
 $('errors-close').onclick = () => { $('errors').hidden = true; $('errors').querySelector('ul').textContent = ''; };
 
 // ---------- adding files ----------
+const openPdf = bytes => A.openSource(pdfjsLib, window.PDFLib, bytes, PDFJS_PARAMS, { pageCount: workerPageCount });
+const BAD_FILE = name => `${name}：無法讀取這個檔案（可以把檔案交給提供這個工具的人看看）`;
+const BAD_PICTURE = name => `${name}：無法讀取這張圖片（可以把檔案交給提供這個工具的人看看）`;
+
+// An opened PDF becomes one source with its pages, in one undo step. PDF files
+// and batches of pictures both end here; `extra` holds what only the latter
+// have (fileNames, sizes). Returns true when it closed an open 頁面調整 slider step.
+async function addSource(r, bytes, name, extra, loading, added) {
+  const id = 's' + (nextId++);
+  const fresh = [];
+  for (let i = 0; i < r.doc.numPages; i++) {
+    if (i % 10 === 0) loading.stage(`準備頁面 ${i}/${r.doc.numPages}`, i, r.doc.numPages);
+    const pg = await r.doc.getPage(i + 1);
+    const [x1, y1, x2, y2] = pg.view;
+    const g = A.geom(pg.rotate, { x: x1, y: y1, w: x2 - x1, h: y2 - y1 });
+    fresh.push({ uid: uid(), src: id, index: i, w: g.w, h: g.h, rotate: g.rotate, shapes: [] });
+  }
+  // one synchronous step per file, so edits made while it loaded and the
+  // undo stack stay consistent
+  S.sources.set(id, { id, name, bytes, doc: r.doc, geoms: fresh.map(p => ({ w: p.w, h: p.h, rotate: p.rotate })), ...extra });
+  if (!S.focus) S.focus = id + ':0';
+  // a 頁面調整 slider mid-drag: close its undo step first, and leave the
+  // selection it is adjusting alone
+  const sliding = !!adjBefore;
+  if (sliding) commitAdjust();
+  commit('加入 ' + name);
+  S.order.push(id); // after commit: undoing the add removes the group as well
+  S.pages.push(...fresh);
+  added.push(...fresh.map(p => p.uid));
+  render();
+  return sliding;
+}
+
 async function addFiles(files) {
   const errs = [];
   const added = [];
+  const pictures = [];
   let keepSel = false;
   for (const f of files) {
-    if (!/\.pdf$/i.test(f.name) && f.type !== 'application/pdf') { errs.push(`${f.name}：不是 PDF 檔`); continue; }
+    const kind = A.fileKind(f.name, f.type);
+    if (kind === 'other') { errs.push(`${f.name}：不是 PDF，也不是支援的圖片（JPG、PNG、HEIC 等）`); continue; }
+    if (kind !== 'pdf') { pictures.push({ file: f, heic: kind === 'heic' }); continue; }
     const loading = loadingCard(f.name);
     try {
       loading.stage('讀取檔案…');
       const bytes = new Uint8Array(await f.arrayBuffer());
       loading.stage('檢查檔案…');
-      const r = await A.openSource(pdfjsLib, window.PDFLib, bytes, PDFJS_PARAMS, { pageCount: workerPageCount });
+      const r = await openPdf(bytes);
       if (r.status === 'encrypted') {
         errs.push(`${f.name}：不支援有密碼保護的 PDF（${r.kind === 'open' ? '需要開啟密碼' : '這個檔案設了權限密碼'}）`);
         continue;
@@ -134,37 +170,20 @@ async function addFiles(files) {
       if (r.status === 'notpdf') { errs.push(`${f.name}：不是 PDF 檔`); continue; }
       if (r.status !== 'ok') {
         console.error(f.name, r.error);
-        errs.push(`${f.name}：無法讀取這個檔案（可以把檔案交給提供這個工具的人看看）`);
+        errs.push(BAD_FILE(f.name));
         continue;
       }
-      const id = 's' + (nextId++);
-      const fresh = [];
-      for (let i = 0; i < r.doc.numPages; i++) {
-        if (i % 10 === 0) loading.stage(`準備頁面 ${i}/${r.doc.numPages}`, i, r.doc.numPages);
-        const pg = await r.doc.getPage(i + 1);
-        const [x1, y1, x2, y2] = pg.view;
-        const g = A.geom(pg.rotate, { x: x1, y: y1, w: x2 - x1, h: y2 - y1 });
-        fresh.push({ uid: uid(), src: id, index: i, w: g.w, h: g.h, rotate: g.rotate, shapes: [] });
-      }
-      // one synchronous step per file, so edits made while it loaded and the
-      // undo stack stay consistent
-      S.sources.set(id, { id, name: f.name, bytes, doc: r.doc, geoms: fresh.map(p => ({ w: p.w, h: p.h, rotate: p.rotate })) });
-      if (!S.focus) S.focus = id + ':0';
-      // a 頁面調整 slider mid-drag: close its undo step first, and leave the
-      // selection it is adjusting alone
-      if (adjBefore) { commitAdjust(); keepSel = true; }
-      commit('加入 ' + f.name);
-      S.order.push(id); // after commit: undoing the add removes the group as well
-      S.pages.push(...fresh);
-      added.push(...fresh.map(p => p.uid));
-      render();
+      if (await addSource(r, bytes, f.name, null, loading, added)) keepSel = true;
     } catch (e) {
       console.error(f.name, e);
-      errs.push(`${f.name}：無法讀取這個檔案（可以把檔案交給提供這個工具的人看看）`);
+      errs.push(BAD_FILE(f.name));
     } finally {
       loading.remove();
+      renderChrome(); // nothing added: back to the start screen
     }
   }
+  // the batch's pictures are one group, after the PDFs
+  if (pictures.length && await addPictures(pictures, errs, added)) keepSel = true;
   const alive = added.filter(id => S.pages.some(p => p.uid === id)); // some may be undone/deleted meanwhile
   if (alive.length && !keepSel && !adjBefore) {
     S.sel = new Set(alive);
@@ -173,6 +192,137 @@ async function addFiles(files) {
     if (S.step === 2) cards.get(alive[0])?.el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   }
   showErrors(errs);
+}
+
+// ---------- pictures ----------
+// Each picture is decoded upright, drawn onto white and kept as a JPEG at most
+// as big as it can print at (A.imagePixels); the batch becomes one PDF, one A4
+// page per picture, and from there on is a PDF like any other. Only 向右轉 has
+// a picture case (rotateEntry): the picture turns on its paper, not the paper.
+// The PDF stays as it is; renderPage and assemble() turn its content.
+// That also drops what a PDF should not carry: EXIF (location), a colour
+// profile, and transparency (which would make Acrobat flatten each page).
+
+// A file name without its last extension (a name that is only an extension stays whole).
+const stripExt = n => n.replace(/\.[^.]+$/, '') || n;
+// What names one page: a PDF page is 「檔名 第 N 頁」, a picture is its own file name.
+const pageName = (src, i) => (src.fileNames ? src.fileNames[i] : `${src.name} 第 ${i + 1} 頁`);
+
+// Size as shown: the browser turns a photo upright by its EXIF orientation.
+function uprightSize(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => { URL.revokeObjectURL(url); resolve({ w: img.naturalWidth, h: img.naturalHeight }); };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('the browser cannot read this picture')); };
+    img.src = url;
+  });
+}
+
+// HEIC: the decoder runs in its own worker, started by the first HEIC file and
+// closed once no batch has a HEIC file left to convert: its wasm memory only
+// ever grows, and ending the worker is the one way to give it back.
+// If it cannot load, or breaks off while decoding, the file that needed it is
+// reported like any unreadable picture; the rest of the page is untouched.
+let heicWorker = null;
+let heicSeq = 0;
+let heicLeft = 0; // HEIC files not converted yet, over all batches being added
+const heicWaiting = new Map();
+function decodeHeic(bytes) {
+  if (!heicWorker) {
+    const w = heicWorker = new Worker(new URL('./heic-worker.js', import.meta.url));
+    w.onmessage = e => {
+      const p = heicWaiting.get(e.data.id);
+      if (!p) return;
+      heicWaiting.delete(e.data.id);
+      if (e.data.error) p.reject(new Error(e.data.error)); else p.resolve(e.data);
+    };
+    w.onerror = e => {
+      if (heicWorker !== w) return; // ended already: an error it sent before that still arrives
+      console.error(e);
+      heicWorker = null; // the next HEIC file tries again
+      w.terminate();
+      for (const p of heicWaiting.values()) p.reject(new Error(e.message || 'the HEIC decoder did not load'));
+      heicWaiting.clear();
+    };
+  }
+  return new Promise((resolve, reject) => {
+    const id = ++heicSeq;
+    heicWaiting.set(id, { resolve, reject });
+    heicWorker.postMessage({ id, bytes }, [bytes.buffer]);
+  });
+}
+// The next HEIC file starts a new one.
+function closeHeicWorker() {
+  if (!heicWorker) return;
+  heicWorker.terminate();
+  heicWorker = null;
+}
+
+// One picture → { jpeg, w, h }: w × h is its upright pixel size, jpeg what goes on its page.
+async function pictureJpeg(file, heic) {
+  let source, w, h;
+  if (heic) {
+    const px = await decodeHeic(new Uint8Array(await file.arrayBuffer()));
+    ({ width: w, height: h } = px);
+    source = new ImageData(new Uint8ClampedArray(px.data), w, h); // already upright: libheif applied the file's rotation
+  } else {
+    ({ w, h } = await uprightSize(file));
+    source = file;
+  }
+  // scaled while decoding, so a huge picture is never held at full size
+  const want = A.imagePixels(w, h);
+  const bitmap = await createImageBitmap(source, { resizeWidth: want.w, resizeHeight: want.h, resizeQuality: 'high' });
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const g = canvas.getContext('2d');
+    g.fillStyle = '#fff';
+    g.fillRect(0, 0, canvas.width, canvas.height);
+    g.drawImage(bitmap, 0, 0);
+    const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', RASTER_JPEG_QUALITY));
+    canvas.width = canvas.height = 0;
+    if (!blob) throw new Error('canvas gave no JPEG');
+    return { jpeg: new Uint8Array(await blob.arrayBuffer()), w, h };
+  } finally {
+    bitmap.close();
+  }
+}
+
+// pictures: [{ file, heic }] of one drop or selection → one source after the PDFs.
+// Returns true when it closed an open 頁面調整 slider step.
+async function addPictures(pictures, errs, added) {
+  pictures.sort((a, b) => A.compareNames(a.file.name, b.file.name));
+  const loading = loadingCard(`圖片（${pictures.length} 張）`);
+  heicLeft += pictures.filter(p => p.heic).length;
+  try {
+    const done = [];
+    for (const [i, { file, heic }] of pictures.entries()) {
+      loading.stage(`轉換圖片 ${i + 1}/${pictures.length}`, i, pictures.length);
+      try {
+        done.push({ name: file.name, ...await pictureJpeg(file, heic) });
+      } catch (e) {
+        console.error(file.name, e);
+        errs.push(BAD_PICTURE(file.name));
+      }
+      if (heic && --heicLeft === 0) closeHeicWorker();
+    }
+    if (!done.length) return false;
+    loading.stage('檢查檔案…');
+    const name = `圖片（${done.length} 張）`;
+    const bytes = await A.imagesToPdf(window.PDFLib, done);
+    const r = await openPdf(bytes);
+    if (r.status !== 'ok') throw new Error('the PDF made from the pictures did not open: ' + r.status);
+    return await addSource(r, bytes, name, { fileNames: done.map(d => d.name), sizes: done.map(({ w, h }) => ({ w, h })) }, loading, added);
+  } catch (e) {
+    console.error(e);
+    errs.push(`圖片（${pictures.length} 張）：無法轉成 PDF（可以把檔案交給提供這個工具的人看看）`);
+    return false;
+  } finally {
+    loading.remove();
+    renderChrome(); // nothing added: back to the start screen
+  }
 }
 // A placeholder card per file while it loads: stage text + progress bar
 // (indeterminate until the page count is known), so a big file never looks
@@ -184,7 +334,7 @@ function loadingCard(name) {
   el.innerHTML = '<div class="thumb"><div class="sheet"><span class="stage">讀取中…</span><progress></progress></div></div><div class="num">&nbsp;</div><div class="src"></div>';
   el.querySelector('.src').textContent = middleTruncate(name, 20);
   (S.step === 1 ? $('groups') : $('grid')).appendChild(el);
-  $('empty').hidden = true;
+  renderChrome(); // the first file: from the start screen to the column the card is in
   const bar = el.querySelector('progress');
   el.stage = (text, value, max) => {
     el.querySelector('.stage').textContent = text;
@@ -280,8 +430,8 @@ function renderGrid() {
     if (grid.children[i] !== c.el) grid.insertBefore(c.el, grid.children[i] || null);
     c.el.querySelector('.num').textContent = i + 1;
     const src = S.sources.get(p.src);
-    c.el.querySelector('.src').textContent = `${middleTruncate(src.name.replace(/\.pdf$/i, ''), 14)} · 第 ${p.index + 1} 頁`;
-    c.el.title = `${src.name} 第 ${p.index + 1} 頁`;
+    c.el.querySelector('.src').textContent = src.fileNames ? middleTruncate(stripExt(src.fileNames[p.index]), 14) : `${middleTruncate(src.name.replace(/\.pdf$/i, ''), 14)} · 第 ${p.index + 1} 頁`;
+    c.el.title = pageName(src, p.index);
     c.el.classList.toggle('selected', S.sel.has(p.uid));
     c.el.setAttribute('aria-selected', S.sel.has(p.uid));
     drawShapesSvg(c.svg, p, { outlines: true });
@@ -389,19 +539,28 @@ function pump() {
     if (!p || !el.isConnected) continue;
     const c = job.c;
     const key = thumbKey(p);
-    if (c.drawnKey === key || inFlight.has(el)) continue;
+    if (inFlight.has(el)) continue;
+    // turned back (undo) before its redraw began: the canvas is right again
+    if (c.drawnKey === key) { c.canvas.style.visibility = ''; continue; }
     rendering++;
     inFlight.add(el);
-    drawThumb(c, p, key)
+    drawThumb(c, { ...p }, key)
       .then(() => { delete c.sheet.dataset.failed; })
       .catch(e => { console.error(e); c.sheet.dataset.failed = '無法顯示縮圖'; })
-      .finally(() => { inFlight.delete(el); rendering--; pump(); });
+      .finally(() => {
+        inFlight.delete(el);
+        rendering--;
+        const now = job.info();
+        if (now && thumbKey(now) !== key) queue.add(el); // turned or adjusted while it was being drawn
+        pump();
+      });
   }
 }
-const thumbKey = p => `${p.src}:${p.index}:${p.rot || 0}:${p.zoom || 0}:${p.margin || 0}`;
+const facing = p => p.rot || p.turn || 0; // degrees; a page has one or the other
+const thumbKey = p => `${p.src}:${p.index}:${p.rot || 0}:${p.turn || 0}:${p.zoom || 0}:${p.margin || 0}`;
 
-// Draw page entry p as the output will show it — rotation, 縮放 (scaled
-// about the centre) and 白邊 (white bands at the edges), annotations off —
+// Draw page entry p as the output will show it — rotation, a picture's turn
+// on its paper, 縮放 (scaled about the centre) and 白邊 (white bands at the edges), annotations off —
 // at `scale` into `canvas`. Thumbnails, the editor and the image version
 // all go through here, so they cannot disagree.
 async function renderPage(page, p, scale, canvas, onTask) {
@@ -409,12 +568,13 @@ async function renderPage(page, p, scale, canvas, onTask) {
   canvas.width = Math.round(vp.width);
   canvas.height = Math.round(vp.height);
   const W = canvas.width, H = canvas.height, k = 1 + (p.zoom || 0) / 100;
+  const [a, b, c, d, e, f] = p.turn ? A.turnMatrix(p.size, 0, p.turn) : [1, 0, 0, 1, 0, 0];
   const g = canvas.getContext('2d');
   g.fillStyle = '#fff';
   g.fillRect(0, 0, W, H);
   const task = page.render({
     canvas, viewport: vp, annotationMode: pdfjsLib.AnnotationMode.DISABLE,
-    transform: k === 1 ? undefined : [k, 0, 0, k, W * (1 - k) / 2, H * (1 - k) / 2],
+    transform: k === 1 && !p.turn ? undefined : [k * a, k * b, k * c, k * d, k * e * scale + W * (1 - k) / 2, k * f * scale + H * (1 - k) / 2],
   });
   if (onTask) onTask(task);
   await task.promise;
@@ -443,7 +603,10 @@ async function drawThumb(c, p, key) {
   }
   c.drawnKey = key;
   drawnCanvas.set(key, c.canvas);
-  c.canvas.style.visibility = '';
+  // turned meanwhile: stay hidden until pump() has drawn it again. An adjustment
+  // does not hide it: the thumbnail follows the slider.
+  const now = jobs.get(c.el).info();
+  c.canvas.style.visibility = now && facing(now) === facing(p) ? '' : 'hidden';
 }
 
 // ---------- step 1: pick pages per file ----------
@@ -454,7 +617,7 @@ const pkey = (src, i) => src + ':' + i;
 const isPicked = (src, i) => S.pages.some(p => p.src === src && p.index === i);
 // Step 1 shows the source page as it is, so an entry's shapes only when it is
 // not turned or adjusted (they are placed on the turned / adjusted page)
-const plainShapes = e => (e && !e.rot && !e.zoom && !e.margin ? e.shapes : []);
+const plainShapes = e => (e && !e.turn && !e.rot && !e.zoom && !e.margin ? e.shapes : []);
 function pick(src, i, on) {
   const key = pkey(src, i);
   if (!on) {
@@ -483,13 +646,14 @@ function pick(src, i, on) {
 }
 function togglePick(src, i) {
   const on = !isPicked(src, i);
-  commit(`${on ? '選回' : '不選'} ${S.sources.get(src).name} 第 ${i + 1} 頁`);
+  commit(`${on ? '選回' : '不選'} ${pageName(S.sources.get(src), i)}`);
   pick(src, i, on);
   render();
 }
 function rangePick(src, from, to, on) {
   const a = Math.min(from, to), b = Math.max(from, to);
-  commit(`${on ? '選回' : '不選'} ${S.sources.get(src).name} 第 ${a + 1}～${b + 1} 頁`);
+  const source = S.sources.get(src);
+  commit(`${on ? '選回' : '不選'} ${source.name} 第 ${a + 1}～${b + 1} ${source.fileNames ? '張' : '頁'}`);
   for (let i = a; i <= b; i++) pick(src, i, on);
   render();
 }
@@ -517,7 +681,7 @@ function renderPicker() {
         '<button class="btn small move" data-move="1" aria-label="下移這份檔案" title="下移這份檔案">↓</button>' +
         '<button class="btn small" data-all="1">全選</button><button class="btn small" data-all="0">全不選</button></header><div class="tiles"></div>';
       el.querySelector('.gname').textContent = src.name;
-      el.querySelector('.gname').title = src.name;
+      el.querySelector('.gname').title = src.fileNames ? `${src.name}，第一張 ${src.fileNames[0]}` : src.name;
       const tiles = src.geoms.map((geo, i) => {
         const t = document.createElement('div');
         t.className = 'tile';
@@ -525,7 +689,7 @@ function renderPicker() {
         t.dataset.key = pkey(id, i);
         t.innerHTML = '<div class="thumb"><div class="sheet"><canvas></canvas><svg></svg></div></div>' +
           '<label class="tick"><input type="checkbox"><span></span></label>';
-        t.querySelector('.tick span').textContent = `第 ${i + 1} 頁`;
+        t.querySelector('.tick span').textContent = `第 ${i + 1} ${src.fileNames ? '張' : '頁'}`;
         const c = makeSheet(t, geo);
         watch(t, c, () => ({ src: id, index: i, w: geo.w, h: geo.h, rotate: geo.rotate }));
         return { el: t, c };
@@ -554,7 +718,7 @@ function renderPicker() {
     g.el.classList.toggle('folded', folded);
     g.el.querySelector('.fold').setAttribute('aria-expanded', !folded);
     g.el.querySelector('.fold').setAttribute('aria-label', folded ? '展開' : '收合');
-    g.el.querySelector('.gcount').textContent = `已選 ${picked} / ${n} 頁`;
+    g.el.querySelector('.gcount').textContent = `已選 ${picked} / ${n} ${src.fileNames ? '張' : '頁'}`;
   });
 }
 
@@ -631,7 +795,7 @@ function previewTarget() {
     return {
       p: { src, index: i, w: geo.w, h: geo.h, rotate: geo.rotate, shapes: plainShapes(entry) },
       key: S.focus,
-      label: `${source.name} · 第 ${i + 1} 頁${isPicked(src, i) ? '' : '（未選）'}`,
+      label: `${source.fileNames ? source.fileNames[i] : `${source.name} · 第 ${i + 1} 頁`}${isPicked(src, i) ? '' : '（未選）'}`,
     };
   }
   const at = S.pages.findIndex(q => q.uid === S.anchor && S.sel.has(q.uid));
@@ -639,7 +803,7 @@ function previewTarget() {
   const p = S.pages[k >= 0 ? k : 0];
   if (!p) return null;
   const src = S.sources.get(p.src);
-  return { p, key: p.uid + '|' + thumbKey(p), label: `第 ${S.pages.indexOf(p) + 1} 頁 · ${src.name} 第 ${p.index + 1} 頁` };
+  return { p, key: p.uid + '|' + thumbKey(p), label: `第 ${S.pages.indexOf(p) + 1} 頁 · ${pageName(src, p.index)}` };
 }
 async function renderPreview() {
   if (!S.pvOpen) return;
@@ -722,6 +886,8 @@ function setStep(n) {
   S.step = n;
   S.sel.clear();
   pvShown = null;
+  // the first files are still loading: their cards are all there is to see, so they come along
+  if (!S.order.length) $(n === 1 ? 'groups' : 'grid').append(...document.querySelectorAll('.card.loading'));
   render();
 }
 $('step1-tab').onclick = () => setStep(1);
@@ -846,7 +1012,18 @@ function deleteSelected() {
 }
 // Turn a page 90° clockwise. Its shapes turn with it, so they stay on the
 // same content: a display point (x, y) of a W×H page goes to (H − y, x).
+// A picture page keeps its upright paper: the picture turns on it and is laid
+// out again, and the shapes go where the picture under them goes (scaled too).
 function rotateEntry(p) {
+  const { sizes } = S.sources.get(p.src);
+  if (sizes) {
+    const from = p.turn || 0;
+    p.size = sizes[p.index];
+    p.turn = (from + 90) % 360;
+    const m = A.turnMatrix(p.size, from, p.turn, p.zoom);
+    for (const s of p.shapes) Object.assign(s, A.turnShape(s, m, p.w, p.h));
+    return;
+  }
   const H = p.h;
   for (const s of p.shapes) {
     const n = { x1: H - s.y1, y1: s.x1, x2: H - s.y2, y2: s.x2 };
@@ -1048,7 +1225,8 @@ async function download(dpi = 0, paperName = '') {
       const sources = [...S.sources.values()].filter(s => used.has(s.id)).map(s => ({ id: s.id, bytes: s.bytes.slice() }));
       bytes = (await inWorker({ op: 'assemble', sources, pages, paper }, sources.map(s => s.bytes.buffer))).bytes;
     }
-    const first = S.sources.get(pages[0].src).name.replace(/\.pdf$/i, '');
+    const first0 = S.sources.get(pages[0].src);
+    const first = first0.fileNames ? stripExt(first0.fileNames[pages[0].index]) : first0.name.replace(/\.pdf$/i, '');
     const name = `${first}-${used.size > 1 ? '合併' : '整理'}${paper ? `-${paperName}` : ''}${dpi ? `-圖片${dpi}dpi` : ''}.pdf`;
     const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
     const a = Object.assign(document.createElement('a'), { href: url, download: name });

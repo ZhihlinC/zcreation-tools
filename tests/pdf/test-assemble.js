@@ -383,6 +383,158 @@ async function testValidation() {
   }
 }
 
+// ---- pictures → A4 pages ----
+const mm = pt => pt * 25.4 / 72;
+// Where each sample goes, worked out by hand (mm, from the page's top left):
+// [pixels w, h] → [width, height, x, top]. The rule: 190 mm wide (210 less 1 cm
+// each side), 1 cm from the top; only if that runs past 277 mm tall is it
+// shrunk to 277 mm and centred.
+const PLACE = [
+  [[4032, 3024], [190, 142.5, 10, 10]],
+  [[3024, 4032], [190, 253.333, 10, 10]],
+  [[2000, 3000], [184.667, 277, 12.667, 10]],
+  [[1170, 2532], [127.998, 277, 41.001, 10]],
+  [[1000, 1000], [190, 190, 10, 10]],
+  [[300, 200], [190, 126.667, 10, 10]],
+];
+// The same after turning 90° or 270°: laid out from the width and height then seen.
+const PLACE_TURNED = [
+  [[4032, 3024], [190, 253.333, 10, 10]],
+  [[3024, 4032], [190, 142.5, 10, 10]],
+  [[4000, 6000], [190, 126.667, 10, 10]],
+  [[300, 200], [184.667, 277, 12.667, 10]],
+  [[1170, 2532], [190, 87.796, 10, 10]],
+  [[1000, 1000], [190, 190, 10, 10]],
+];
+// the images a pdf.js operator list paints, as boxes in user space (points);
+// right = where the picture's own left-to-right points on the page
+function drawnImages(pdfjs, ol) {
+  const OPS = Object.fromEntries(Object.entries(pdfjs.OPS).map(([k, v]) => [v, k]));
+  let ctm = [1, 0, 0, 1, 0, 0];
+  const stack = [], out = [];
+  const mul = (m, n) => [m[0] * n[0] + m[1] * n[2], m[0] * n[1] + m[1] * n[3], m[2] * n[0] + m[3] * n[2], m[2] * n[1] + m[3] * n[3], m[4] * n[0] + m[5] * n[2] + n[4], m[4] * n[1] + m[5] * n[3] + n[5]];
+  ol.fnArray.forEach((fn, i) => {
+    const op = OPS[fn];
+    if (op === 'save') stack.push(ctm);
+    else if (op === 'restore') ctm = stack.pop();
+    else if (op === 'transform') ctm = mul(ol.argsArray[i], ctm);
+    else if (op === 'paintImageXObject') {
+      const [a, b, c, d, e, f] = ctm, zero = v => Math.abs(v) < 1e-3;
+      out.push({
+        x: e + Math.min(0, a) + Math.min(0, c), y: f + Math.min(0, b) + Math.min(0, d), w: Math.abs(a) + Math.abs(c), h: Math.abs(b) + Math.abs(d),
+        right: zero(b) && zero(c) ? (a > 0 && d > 0 ? 'right' : a < 0 && d < 0 ? 'left' : 'mirrored') : zero(a) && zero(d) ? (b < 0 && c > 0 ? 'down' : b > 0 && c < 0 ? 'up' : 'mirrored') : 'skewed',
+      });
+    }
+  });
+  return out;
+}
+async function testPictures() {
+  const tol = 0.05;
+  for (const [[w, h], [bw, bh, bx, by]] of PLACE) {
+    const p = A.imagePlace(w, h);
+    const got = [mm(p.w), mm(p.h), mm(p.x), mm(p.y)];
+    check(`picture ${w}x${h}: size and position`, [bw, bh, bx, by].every((v, i) => Math.abs(v - got[i]) <= tol), got.map(v => v.toFixed(3)).join(' ') + ' vs ' + [bw, bh, bx, by].join(' '));
+  }
+  // the pixels kept: 300 dpi as it is or turned 90°, whichever needs more, never more than the picture has
+  for (const [[w, h], [pw, ph]] of [
+    [[4032, 3024], [2992, 2244]], [[3024, 4032], [2244, 2992]], [[4000, 6000], [2181, 3272]], [[6000, 4000], [3272, 2181]],
+    [[3000, 2000], [3000, 2000]], [[2000, 3000], [2000, 3000]], [[300, 200], [300, 200]], [[1000, 1000], [1000, 1000]],
+  ]) {
+    const px = A.imagePixels(w, h);
+    check(`picture ${w}x${h}: kept as ${pw}x${ph}`, Math.abs(px.w - pw) <= 1 && Math.abs(px.h - ph) <= 1, JSON.stringify(px));
+  }
+  // another paper size is used, not a fixed A4
+  const b4 = A.imagePlace(1000, 1000, A.paperPt('B4'));
+  check('picture on B4: 237 mm wide, 1 cm in', Math.abs(mm(b4.w) - 237) <= tol && Math.abs(mm(b4.x) - 10) <= tol, `${mm(b4.w)} ${mm(b4.x)}`);
+  let threw = false;
+  try { A.imagePlace(0, 100); } catch (e) { threw = true; }
+  check('picture of no size is refused', threw);
+
+  // file names: numbers by value, case ignored, ties in a fixed order
+  const sorted = names => [...names].sort(A.compareNames).join();
+  check('sort: 2 before 10, case ignored', sorted(['IMG_10', 'img_1', 'IMG_2']) === 'img_1,IMG_2,IMG_10', sorted(['IMG_10', 'img_1', 'IMG_2']));
+  check('sort: a name that differs only in case has a fixed place', sorted(['a', 'A']) === 'A,a' && sorted(['A', 'a']) === 'A,a');
+  check('sort: Chinese names with numbers', sorted(['第10題.jpg', '第2題.jpg', '第1題.jpg']) === '第1題.jpg,第2題.jpg,第10題.jpg', sorted(['第10題.jpg', '第2題.jpg', '第1題.jpg']));
+
+  // what a file is
+  for (const [name, type, want] of [
+    ['a.pdf', 'application/pdf', 'pdf'], ['A.PDF', '', 'pdf'], ['noext', 'application/pdf', 'pdf'],
+    ['a.jpg', 'image/jpeg', 'image'], ['a.JPEG', '', 'image'], ['a.png', '', 'image'], ['a.webp', '', 'image'], ['a.gif', '', 'image'], ['a.bmp', '', 'image'],
+    ['a.heic', '', 'heic'], ['a.HEIF', '', 'heic'], ['a.heic', 'image/heic', 'heic'],
+    ['noext', 'image/png', 'image'], ['noext', 'image/heif-sequence', 'heic'], ['noext', 'image/heic', 'heic'],
+    ['a.avif', 'image/avif', 'other'], ['a.svg', 'image/svg+xml', 'other'], ['a.tiff', 'image/tiff', 'other'], ['a.txt', 'text/plain', 'other'],
+    ['a.constructor', '', 'other'], ['noext', '', 'other'],
+    ['a.png', 'image/heic', 'image'], // a name with an extension is judged by it
+    ['a.jfif', 'image/jpeg', 'image'], ['a.jfif', '', 'image'], // what some browsers name a saved JPEG
+    // an extension that is not listed says nothing: the type decides
+    ['a.jpe', 'image/jpeg', 'image'], ['a.pjpeg', 'image/jpeg', 'image'], ['a.xyz', 'image/heic', 'heic'], ['a.xyz', '', 'other'],
+  ]) check(`file kind: ${name} (${type || 'no type'}) is ${want}`, A.fileKind(name, type) === want, A.fileKind(name, type));
+
+  // a PDF of pictures: one A4 page each, the picture where imagePlace says
+  const jpeg = new Uint8Array(fs.readFileSync(path.join(FIX, 'images', 'exif-1.jpg')));
+  const bytes = await A.imagesToPdf(PDFLib, PLACE.map(([[w, h]]) => ({ jpeg, w, h })));
+  const doc = await open(bytes);
+  check('pictures PDF: one page each', doc.numPages === PLACE.length, doc.numPages);
+  for (let i = 0; i < doc.numPages; i++) {
+    const page = await doc.getPage(i + 1);
+    const [bw, bh, bx, by] = PLACE[i][1];
+    const imgs = drawnImages(pdfjs, await page.getOperatorList());
+    const view = page.view;
+    check(`pictures PDF p${i + 1}: A4 portrait`, Math.abs(mm(view[2] - view[0]) - 210) <= tol && Math.abs(mm(view[3] - view[1]) - 297) <= tol, view.join());
+    const g = imgs[0] && [mm(imgs[0].w), mm(imgs[0].h), mm(imgs[0].x), mm(view[3] - imgs[0].y - imgs[0].h)];
+    check(`pictures PDF p${i + 1}: one picture, where the table puts it`, imgs.length === 1 && [bw, bh, bx, by].every((v, k) => Math.abs(v - g[k]) <= tol), g && g.map(v => v.toFixed(3)).join(' '));
+  }
+}
+
+// 向右轉 on a picture page: the picture turns on its upright paper
+async function testPictureTurn() {
+  const tol = 0.05;
+  const jpeg = new Uint8Array(fs.readFileSync(path.join(FIX, 'images', 'exif-1.jpg')));
+  const images = async bytes => (await PDFLib.PDFDocument.load(bytes)).context.enumerateIndirectObjects()
+    .filter(([, o]) => o.dict && String(o.dict.get(PDFLib.PDFName.of('Subtype'))) === '/Image').length;
+  const placed = async (page, H) => drawnImages(pdfjs, await page.getOperatorList()).map(g => ({ mm: [mm(g.w), mm(g.h), mm(g.x), mm(H - g.y - g.h)], right: g.right }));
+  for (const [turn, table, right] of [[0, PLACE, 'right'], [90, PLACE_TURNED, 'down'], [180, PLACE, 'left'], [270, PLACE_TURNED, 'up']]) {
+    const bytes = await A.imagesToPdf(PDFLib, table.map(([[w, h]]) => ({ jpeg, w, h })));
+    check(`turn ${turn}: the source holds one image per picture`, await images(bytes) === table.length, await images(bytes));
+    const entry = i => ({ src: 's', index: i, shapes: [], w: 595.28, h: 841.89, rotate: 0, turn, size: { w: table[i][0][0], h: table[i][0][1] } });
+    const doc = await open(await A.assemble(PDFLib, [{ id: 's', bytes }], table.map((_, i) => entry(i))));
+    for (let i = 0; i < table.length; i++) {
+      const [[w, h], want] = table[i], page = await doc.getPage(i + 1), view = page.view;
+      const got = await placed(page, view[3]);
+      check(`turn ${turn} ${w}x${h}: A4 portrait`, page.rotate === 0 && Math.abs(mm(view[2]) - 210) <= tol && Math.abs(mm(view[3]) - 297) <= tol, `${view} rot ${page.rotate}`);
+      check(`turn ${turn} ${w}x${h}: one picture, where the table puts it`, got.length === 1 && want.every((v, k) => Math.abs(v - got[0].mm[k]) <= tol), JSON.stringify(got));
+      check(`turn ${turn} ${w}x${h}: turned clockwise`, got.length === 1 && got[0].right === right, got[0] && got[0].right);
+    }
+    const one = await images(await A.assemble(PDFLib, [{ id: 's', bytes }], [entry(1)])), two = await images(await A.assemble(PDFLib, [{ id: 's', bytes }], [entry(1), entry(3)]));
+    check(`turn ${turn}: a page carries only its own image`, one === 1 && two === 2, `${one}, ${two}`);
+  }
+  // 縮放 goes around the turn: about the page centre, whatever the picture's place
+  const bytes = await A.imagesToPdf(PDFLib, [{ jpeg, w: 4032, h: 3024 }]);
+  const zoomed = await (await open(await A.assemble(PDFLib, [{ id: 's', bytes }], [{ src: 's', index: 0, shapes: [], turn: 90, size: { w: 4032, h: 3024 }, zoom: 10 }]))).getPage(1);
+  const z = await placed(zoomed, zoomed.view[3]);
+  check('turn 90 with 縮放 +10%: scaled about the page centre', z.length === 1 && [209, 278.667, 0.5, -3.85].every((v, k) => Math.abs(v - z[0].mm[k]) <= tol), JSON.stringify(z));
+
+  // shapes, mm from the page's top left: [x1, y1, x2, y2]
+  const pt = v => v * 72 / 25.4, size = { w: 4032, h: 3024 };
+  const step = (box, from, zoom, type = 'rect') => {
+    const s = Object.fromEntries(['x1', 'y1', 'x2', 'y2'].map((k, i) => [k, pt(box[i])]));
+    const n = A.turnShape({ type, ...s }, A.turnMatrix(size, from, (from + 90) % 360, zoom), pt(210), pt(297));
+    return [n.x1, n.y1, n.x2, n.y2].map(mm);
+  };
+  const same = (a, b) => a.every((v, i) => Math.abs(v - b[i]) <= tol);
+  for (const [what, got, want] of [
+    ['on the picture', step([20, 20, 60, 40], 0), [160, 23.333, 186.667, 76.667]],
+    ['in the strip below: moved back onto the page', step([20, 200, 60, 220], 0), [0, 23.333, 26.667, 76.667]],
+    ['past the right edge: moved back', step([20, -20, 60, 20], 0), [156.667, 23.333, 210, 76.667]],
+    ['縮放 +10%', step([11.5, 7.15, 55.5, 29.15], 0, 10), [165.5, 10.817, 194.833, 69.483]],
+    ['a line keeps its ends', step([20, 20, 60, 40], 0, 0, 'line'), [186.667, 23.333, 160, 76.667]],
+    ['taller than the page: starts at the top edge', step([-60, 20, 200, 40], 0), [160, 0, 186.667, 346.667]],
+  ]) check(`turned shape ${what}`, same(got, want), got.map(v => v.toFixed(3)).join(' '));
+  let box = [20, 20, 60, 40];
+  for (const from of [0, 90, 180, 270]) box = step(box, from);
+  check('turned shape: four turns bring it back', same(box, [20, 20, 60, 40]), box.map(v => v.toFixed(3)).join(' '));
+}
+
 (async () => {
   pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
   await testDisplayToPdf();
@@ -399,6 +551,8 @@ async function testValidation() {
   await testGeometryGuard();
   await testOpenSource();
   await testValidation();
+  await testPictures();
+  await testPictureTurn();
   console.log(`${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(2); });
